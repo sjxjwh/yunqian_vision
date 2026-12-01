@@ -68,7 +68,7 @@ public:
 
   bool checkinit();
 
-  // 抗变速小陀螺门控自适应过程噪声（默认 0=关闭，与原版完全等价；1=门控 Adaptive Q）
+  // 抗变速小陀螺自适应过程噪声（0=关闭，1=门控 Adaptive Q，2=残差投影分轴自适应 Q / IAE）
   void set_adaptive_spin_mode(int mode) { adaptive_spin_mode_ = mode; }
   int adaptive_spin_mode() const { return adaptive_spin_mode_; }
 
@@ -84,6 +84,9 @@ private:
   double w_dot_ema_ = 0.0;
   double w_var_ema_ = 0.0;
   double nis_ratio_ema_ = 0.0;
+  double nis_fast_ema_ = 0.0;
+  double innov_w_ema_ = 0.0;
+  double innov_v_ema_ = 0.0;
   double last_predict_dt_ = 0.01;
 
   tools::ExtendedKalmanFilter ekf_;

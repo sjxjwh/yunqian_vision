@@ -1799,7 +1799,17 @@ int main(int argc, char ** argv)
       return c;
     };
 
-    // 12 大全频段/全工况矩阵：常规基线 (5 项) + 不同频率变速 (5 项) + 变速平移联合 (2 项)
+    auto make_h2 = [](double w0, double f0, double b1, double a2, double b2) {
+      SpinCurve c;
+      c.w0 = w0;
+      c.f0 = f0;
+      c.b[0] = b1;
+      c.a[1] = a2;
+      c.b[1] = b2;
+      return c;
+    };
+
+    // 13 大全频段/全工况矩阵：常规基线 (5 项) + 不同频率变速 (6 项含 w_min=2.8 最优曲线) + 变速平移联合 (2 项)
     const std::vector<VisionTargetCase> cases = {
       {"01.静止/极低速 (w=0.5)", make_const(0.5), 0.0, 0.0},
       {"02.中速匀速陀螺 (w=4.5)", make_const(4.5), 0.0, 0.0},
@@ -1813,19 +1823,18 @@ int main(int argc, char ** argv)
       {"10.高频变速 1.8Hz (w=4.5±2.5)", make_sin(4.5, 1.80, 2.5), 0.0, 0.0},
       {"11.低频变速+敌平移 (0.6Hz, v=1.2)", make_sin(3.0, 0.60, 2.8), 1.2, 0.0},
       {"12.中频变速+敌平移 (1.24Hz, v=1.2)", make_sin(2.0, 1.24, 2.85), 1.2, 0.0},
+      {"13.w_min=2.8最优 (1.14Hz,[2.8,7.0])", make_h2(4.92, 0.57, 0.0, 1.91, -0.85), 0.0, 0.0},
     };
 
-    std::cout << "=== 视觉端 Mode 1 (门控 Adaptive Q) 全频段 12 工况回归与收益压测 (3 相位平均, 6.0s) ===\n"
-              << "工况                               | 2.0m (Base -> M1)      | 3.0m (Base -> M1)      | 4.0m (Base -> M1)      | 5.0m (Base -> M1)      | 均值ΔDPS / ΔHit\n"
-              << "-----------------------------------+------------------------+------------------------+------------------------+------------------------+----------------\n";
+    std::cout << "=== 视觉端 Base vs Mode 1 (门控Q) vs Mode 2 (残差投影IAE) 13 工况压测 (3 相位平均, 6.0s) ===\n"
+              << "工况                                | Base (DPS/Hit) | M1 门控 (DPS/Hit) | M2 残差 (DPS/Hit) | M2-Base      | M2-M1\n"
+              << "------------------------------------+----------------+-------------------+-------------------+--------------+-------------\n";
 
-    int pass_cnt = 0;
-    int warn_cnt = 0;
+    int pass_m1 = 0, pass_m2 = 0;
     for (const auto & tc : cases) {
       const double T = 1.0 / std::max(0.1, tc.curve.f0);
-      double sum_dps0 = 0.0, sum_dps1 = 0.0, sum_hit0 = 0.0, sum_hit1 = 0.0;
-      std::ostringstream row;
-      row << std::left << std::setw(34) << tc.name << " | ";
+      double sum_dps0 = 0.0, sum_dps1 = 0.0, sum_dps2 = 0.0;
+      double sum_hit0 = 0.0, sum_hit1 = 0.0, sum_hit2 = 0.0;
       for (double d : {2.0, 3.0, 4.0, 5.0}) {
         const AdversaryVariant vp{
           "prob", d, opt.yaml_def.prob_near, opt.yaml_def.prob_far, 0.85, 0.005, 0.20, 1.0f, 25.0};
@@ -1846,26 +1855,32 @@ int main(int argc, char ** argv)
         };
         const auto r0 = eval_mode(0);
         const auto r1 = eval_mode(1);
+        const auto r2 = eval_mode(2);
         sum_dps0 += r0.sim_hits_per_s;
         sum_dps1 += r1.sim_hits_per_s;
+        sum_dps2 += r2.sim_hits_per_s;
         sum_hit0 += r0.sim_hit_rate;
         sum_hit1 += r1.sim_hit_rate;
-        row << std::right << std::fixed << std::setprecision(2) << std::setw(4) << r0.sim_hits_per_s
-            << "(" << std::setprecision(0) << std::setw(3) << (r0.sim_hit_rate * 100.0) << "%)->"
-            << std::setprecision(2) << std::setw(4) << r1.sim_hits_per_s
-            << "(" << std::setprecision(0) << std::setw(3) << (r1.sim_hit_rate * 100.0) << "%) | ";
+        sum_hit2 += r2.sim_hit_rate;
       }
-      const double ddps = (sum_dps1 - sum_dps0) / 4.0;
-      const double dhit = (sum_hit1 - sum_hit0) / 4.0 * 100.0;
-      const bool ok = (ddps >= -0.15 && dhit >= -1.5);
-      if (ok) pass_cnt++;
-      else warn_cnt++;
-      row << std::fixed << std::setprecision(2) << (ddps >= 0 ? "+" : "") << ddps << "/s "
-          << std::setprecision(1) << (dhit >= 0 ? "+" : "") << dhit << "% "
-          << (ok ? "[OK]" : "[WARN]");
-      std::cout << row.str() << "\n";
+      const double d0 = sum_dps0 / 4.0, h0 = sum_hit0 / 4.0 * 100.0;
+      const double d1 = sum_dps1 / 4.0, h1 = sum_hit1 / 4.0 * 100.0;
+      const double d2 = sum_dps2 / 4.0, h2 = sum_hit2 / 4.0 * 100.0;
+      if (d1 - d0 >= -0.15 && h1 - h0 >= -1.5) pass_m1++;
+      if (d2 - d0 >= -0.15 && h2 - h0 >= -1.5) pass_m2++;
+      std::cout << std::left << std::setw(35) << tc.name << " | " << std::right << std::fixed
+                << std::setprecision(2) << std::setw(5) << d0 << " (" << std::setprecision(1)
+                << std::setw(5) << h0 << "%) | " << std::setprecision(2) << std::setw(5) << d1
+                << " (" << std::setprecision(1) << std::setw(5) << h1 << "%)    | "
+                << std::setprecision(2) << std::setw(5) << d2 << " (" << std::setprecision(1)
+                << std::setw(5) << h2 << "%)    | " << std::setprecision(2)
+                << ((d2 - d0) >= 0 ? "+" : "") << (d2 - d0) << " / " << std::setprecision(1)
+                << ((h2 - h0) >= 0 ? "+" : "") << (h2 - h0) << "% | " << std::setprecision(2)
+                << ((d2 - d1) >= 0 ? "+" : "") << (d2 - d1) << " / " << std::setprecision(1)
+                << ((h2 - h1) >= 0 ? "+" : "") << (h2 - h1) << "%\n";
     }
-    std::cout << "\n汇总: " << pass_cnt << "/" << cases.size() << " 工况达标 (约等于或优于基线)，WARN=" << warn_cnt << "\n";
+    std::cout << "\n汇总 (2~5m 四距离均值): M1 达标=" << pass_m1 << "/" << cases.size()
+              << ", M2 达标=" << pass_m2 << "/" << cases.size() << "\n";
     return 0;
   }
 

@@ -7,8 +7,9 @@
 | `scripts/run_sim.sh` | **仿真闭环一键启动**（`daedalus` + `sim_standard`，`Ctrl+C` 同时退出） | `./scripts/run_sim.sh`<br>`./scripts/run_sim.sh --profile`<br>`./scripts/run_sim.sh --vision-only` |
 | `scripts/run_standard.sh` | **实机自瞄启动**（`standard_mpc`，默认 `--no-fire --web` 安全调试） | `./scripts/run_standard.sh`<br>`./scripts/run_standard.sh --live`<br>`./scripts/run_standard.sh --live --web` |
 | `scripts/run_camera_web.sh` | **相机 Web 预览与无损抓拍**（`camera_web_test`） | `./scripts/run_camera_web.sh`<br>`./scripts/run_camera_web.sh -p 8091` |
-| `scripts/run_tests.sh` | **离线单元测试**（4 项核心单测，不依赖硬件） | `./scripts/run_tests.sh`<br>`./scripts/run_tests.sh --build` |
+| `scripts/run_tests.sh` | **离线单元测试**（5 项核心单测，不依赖硬件） | `./scripts/run_tests.sh`<br>`./scripts/run_tests.sh --build` |
 | `scripts/build.sh` | **快捷编译**（自动识别 `.deps/toolchain.cmake` 或系统依赖） | `./scripts/build.sh sim`<br>`./scripts/build.sh real`<br>`./scripts/build.sh sim_standard` |
+| `scripts/build_daedalus.sh` | **增量编译本地仿真器**（`.sim/daedalus` → `.rust/target/release/daedalus`，单文件改动约 25 s） | `./scripts/build_daedalus.sh`<br>`./scripts/build_daedalus.sh --check` |
 | `scripts/deploy_orin.sh` | **同步到 Orin NX**（默认 `yq11@192.168.55.1`，可选远程编译） | `./scripts/deploy_orin.sh`<br>`./scripts/deploy_orin.sh --build`<br>`./scripts/deploy_orin.sh --dry-run` |
 | `tools/run_real_sysid.sh` | **实车云台系统辨识**（已有脚本，带限位安全确认与自动拟合） | `./tools/run_real_sysid.sh configs/standard3.yaml` |
 

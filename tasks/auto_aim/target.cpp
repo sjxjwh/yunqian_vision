@@ -126,7 +126,7 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
     v1 = 8;     // 水平加速度方差：抑制云台快速跟随时图像-姿态微小错位被吸成假平动速度
     v1_z = 1;   // 竖直加速度方差：避免相邻板高度差 h 被 z/vz 吃掉
     v2 = 40;    // 角加速度方差（抑制换板时 w 剧烈甩动）
-    if (adaptive_spin_mode_ >= 1 && update_count_ >= 20) {
+    if (adaptive_spin_mode_ == 1 && update_count_ >= 20) {
       // 双门控：
       // 1) update_count_ >= 20 跳过冷启动收敛期，确保常规匀速/平移目标 gate 严格为 0（零回归）；
       // 2) 仅当旋转角速度出现持续变化 (w_var_ema_ > 4.5) 时才允许 NIS 辅助放大 v2；
@@ -135,6 +135,18 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
       const double nis_excess = (w_var_ema_ > 4.5) ? std::max(0.0, nis_ratio_ema_ - 2.6) : 0.0;
       adaptive_gate = std::clamp(alpha_excess / 8.0 + nis_excess / 2.5, 0.0, 1.0);
       v2 = 40.0 * (1.0 + 8.0 * adaptive_gate);
+    } else if (adaptive_spin_mode_ >= 2 && update_count_ >= 20) {
+      // 残差投影分轴自适应 Q (IAE)：利用 dx = K*y 分别估计旋转与平动过程噪声，快升慢降，不污染几何常量；
+      // 上限收紧至 v1<=32 (4x)、v2<=320 (8x)，避免 P 过度膨胀导致 Layer 2 P_phys 火控保守停火。
+      const double nis_boost = std::clamp((nis_fast_ema_ - 1.6) / 2.2, 0.0, 1.0);
+      const double w_eff = std::max(0.0, innov_w_ema_ - 4.5);
+      const double v_eff = std::max(0.0, innov_v_ema_ - 2.2);
+      const double v2_iae =
+        40.0 + 1.4 * w_eff * w_eff + 120.0 * nis_boost * (w_eff > 0.5 ? 1.0 : 0.25);
+      const double v1_iae =
+        8.0 + 1.2 * v_eff * v_eff + 12.0 * nis_boost * (v_eff > 0.3 ? 1.0 : 0.0);
+      v2 = std::clamp(v2_iae, 40.0, 320.0);
+      v1 = std::clamp(v1_iae, 8.0, 32.0);
     }
   }
   auto a = dt * dt * dt * dt / 4;
@@ -483,20 +495,40 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
   }
 
   Eigen::MatrixXd R = R_dig.asDiagonal();
+  const double prior_vx = ekf_.x[1];
+  const double prior_vy = ekf_.x[3];
+  const double prior_w = ekf_.x[7];
   ekf_.update(z, H, R, h, z_subtract);
 
   if (adaptive_spin_mode_ >= 1 && name != ArmorName::outpost && update_count_ >= 15) {
-    const double nis_ratio = ekf_.last_nis / std::max(1, z_dim);
+    const double dt_eff = std::clamp(last_predict_dt_, 0.005, 0.05);
+    const double nis_ratio = std::clamp(ekf_.last_nis / std::max(1, z_dim), 0.0, 20.0);
     nis_ratio_ema_ = (update_count_ == 15) ? nis_ratio : (0.85 * nis_ratio_ema_ + 0.15 * nis_ratio);
     const double cur_w = ekf_.x[7];
     if (has_prev_w_) {
-      const double dt_eff = std::clamp(last_predict_dt_, 0.005, 0.05);
       const double raw_alpha = std::clamp((cur_w - prev_w_) / dt_eff, -50.0, 50.0);
       w_dot_ema_ = 0.80 * w_dot_ema_ + 0.20 * raw_alpha;
       w_var_ema_ = 0.85 * w_var_ema_ + 0.15 * std::abs(w_dot_ema_);
     }
     prev_w_ = cur_w;
     has_prev_w_ = true;
+
+    // 残差投影增量 dx = K * y（用于 Mode 2 快升慢降分轴自适应 Q）
+    const double innov_alpha = std::min(std::abs(ekf_.x[7] - prior_w) / dt_eff, 60.0);
+    const double innov_a_xy =
+      std::min(std::hypot(ekf_.x[1] - prior_vx, ekf_.x[3] - prior_vy) / dt_eff, 25.0);
+    if (update_count_ == 15) {
+      nis_fast_ema_ = nis_ratio;
+      innov_w_ema_ = innov_alpha;
+      innov_v_ema_ = innov_a_xy;
+    } else {
+      const double a_nis = (nis_ratio > nis_fast_ema_) ? 0.35 : 0.12;
+      const double a_w = (innov_alpha > innov_w_ema_) ? 0.35 : 0.10;
+      const double a_v = (innov_a_xy > innov_v_ema_) ? 0.30 : 0.10;
+      nis_fast_ema_ = (1.0 - a_nis) * nis_fast_ema_ + a_nis * nis_ratio;
+      innov_w_ema_ = (1.0 - a_w) * innov_w_ema_ + a_w * innov_alpha;
+      innov_v_ema_ = (1.0 - a_v) * innov_v_ema_ + a_v * innov_a_xy;
+    }
   }
 
   // 更新跟踪状态标记（取本帧代价最低的主板 id 作为 last_id）
