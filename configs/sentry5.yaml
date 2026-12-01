@@ -1,0 +1,126 @@
+enemy_color: "red"
+# enemy_color: "blue"
+
+#####-----神经网络参数-----#####
+yolo_name: yolov5
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+trt_engine_path: assets/yolov5_nms.fp16.engine   # Orin NX 本机编译生成（不可直接复用三号步兵 .engine）
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: CPU
+min_confidence: 0.65
+vote_frames: 5            # 识别平滑：最近 N 帧多数票（0=关闭）
+use_traditional: true
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+
+use_roi: false
+
+#####-----传统方法参数-----#####
+threshold: 110
+max_angle_error: 45 # degree
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25 # degree
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+use_uvl_ekf: true         # 图像平面 UVL+深度差 多观测联合更新与图像空间匹配（false=旧 YPDA）
+use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧自动扩回全图）
+use_adaptive_spin_q: true # 门控自适应角加速度过程噪声（常规目标零回归，变速小陀螺自动放大 v2）
+
+#####-----aimer参数-----#####
+yaw_offset: 0.0   # degree（新车联调清零）
+pitch_offset: 0.0 # degree（新车联调清零）
+comming_angle: 55 # degree
+leaving_angle: 20 # degree
+decision_speed: 7 # rad/s
+# 参考 27-sentrycontrol 实测（力矩到动作延迟 7~10 ms，自瞄绕过手动规划器），先取保守初值 0.008 s，实车联调微调
+high_speed_delay_time: 0.008 # s
+low_speed_delay_time: 0.008  # s (planner 使用此值)
+
+#####-----shooter参数-----#####
+first_tolerance: 3  # 近距离射击容差，degree
+second_tolerance: 2 # 远距离射击容差，degree
+judge_distance: 2   # 距离判断阈值
+auto_fire: true     # 是否由自瞄控制射击
+
+#####-----工业相机参数（与三号步兵同型号海康相机）-----#####
+camera_name: "hikrobot"
+exposure_ms: 3.0
+frame_rate: 100           # 对齐 MPC 100 Hz
+gain: 16.9
+vid_pid: "2bdf:0001"
+
+# 1 0 0 / 0 1 0 / 0 0 1
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+# 暂借同型号相机内参初值（三号步兵 ChArUco 标定），5 号哨兵装机后需本机重标定内参
+camera_matrix: [1809.070395, 0.0, 710.860123, 0.0, 1806.340519, 533.309165, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.05226311, -0.06683318, -0.00312159, 0.00145638, 0.0]
+
+# 理想水平安装矩阵（装车后由手眼标定/URDF 替换）
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+t_camera2gimbal: [0.0, 0.0, 0.0]
+
+#####-----cboard参数-----#####
+quaternion_canid: 0x100
+bullet_speed_canid: 0x101
+send_canid: 0xff
+can_interface: "can0"
+
+#####-----gimbal参数（对齐 27-sentrycontrol/gimbal/VISION_AUTOAIM_GUIDE.md）-----#####
+# 云台 C 板 Type-C USB-CDC（注意不要误插底盘板导航口；建议配 udev 固定为 /dev/gimbal）
+com_port: "/dev/ttyACM0"
+pitch_up_positive: true   # 串口协议 pitch 抬头为正，内部自动转换为视觉右手系
+pitch_min_deg: -14.3      # 5 号哨兵上 Pitch 机械软限位下限 -14.3°（低于此值云台到不了）
+pitch_max_deg: 30.0       # Pitch 机械上限 +30.0°
+# 27-sentrycontrol 上行 q = q_z(yaw) * q_y(-pitch) 已为标准云台右手系（roll=0），单位阵直通即可
+R_gimbal2imu: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+use_euler_q: false
+camera_latency_ms: 4.0    # 同型号相机初值，实车联调需用二阶差分复测
+zero_vel_ff: false        # 27-sentrycontrol 强烈建议下发 yaw_vel / yaw_acc 前馈（±8 rad/s, ±50 rad/s^2）
+yaw_kp: 0
+yaw_kd: 0
+pitch_kp: 0
+pitch_kd: 0
+
+#####-----planner-----#####
+air_k: 0.02043            # 17mm 弹丸二维耦合二次空气阻力系数 (m^-1)
+fire_thresh: 0.0035
+fire_margin: 0.70         # 3D 弹道-装甲面有效命中核心比例
+max_fire_angle: 60        # degree，允许开火的最大 3D 入射角
+
+max_yaw_acc: 45.0         # rad/s^2（对齐电控 yaw_acc 前馈限幅 ±50 rad/s^2，留 10% 裕度）
+Q_yaw: [2.0e6, 0]
+R_yaw: [1]
+gimbal_yaw_wn: 0.0        # 不在视觉叠传递函数逆模型，阻尼与前馈下沉电控闭环
+gimbal_yaw_zeta: 0.7
+Q_yaw_plant: [40.0, 0.08]
+R_yaw_plant: [2.5]
+max_yaw_cmd_offset: 0.14  # rad (~8°)，限制单步指令相对偏移
+
+max_pitch_acc: 40.0       # rad/s^2（Pitch 尚未辨识且电控 pitch_vel 限幅 ±0.5 rad/s、不用 pitch_acc，保守起步）
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+gimbal_pitch_wn: 0.0
+gimbal_pitch_zeta: 0.7
+
+#####-----buff_detector参数-----#####
+model: "assets/yolo11_buff_int8.xml"
+
+#####-----buff_aimer参数-----#####
+fire_gap_time: 0.700      # s
+predict_time: 0.120       # s

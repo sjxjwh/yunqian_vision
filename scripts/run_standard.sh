@@ -11,7 +11,7 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/_env.sh"
 
-CONFIG="configs/standard3.yaml"
+CONFIG="configs/sentry5.yaml"
 LIVE_MODE=0
 ENABLE_WEB=1
 WEB_SET=0
@@ -25,7 +25,7 @@ usage() {
 用法: $(basename "$0") [选项]
 
 选项:
-  -c, --config FILE   配置文件（默认: configs/standard3.yaml）
+  -c, --config FILE   配置文件（默认: configs/sentry5.yaml）
   --debug             安全调试模式：禁止发弹 + 开启 WebViewer（默认）
   --live              实弹模式：允许发弹（不加 --no-fire），默认关闭 WebViewer
   --web               开启 WebViewer
