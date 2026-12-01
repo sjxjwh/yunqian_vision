@@ -26,10 +26,13 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   normal_temp_lost_count_ = max_temp_lost_count_;
   use_uvl_ekf_ = yaml["use_uvl_ekf"] ? yaml["use_uvl_ekf"].as<bool>() : true;
   use_focus_roi_ = yaml["use_focus_roi"] ? yaml["use_focus_roi"].as<bool>() : true;
+  use_adaptive_spin_q_ =
+    yaml["use_adaptive_spin_q"] ? yaml["use_adaptive_spin_q"].as<bool>() : true;
   tools::logger()->info(
-    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {}",
+    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: {}",
     use_uvl_ekf_ ? "UVL+Diff 图像重投影" : "YPDA PnP 位姿",
-    use_focus_roi_ ? "开启" : "关闭");
+    use_focus_roi_ ? "开启" : "关闭",
+    use_adaptive_spin_q_ ? "开启" : "关闭");
 }
 
 cv::Rect Tracker::focus_roi(
@@ -287,6 +290,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     target_ = Target(armor, t, radius, 4, P0_dig);
   }
 
+  target_.set_adaptive_spin_mode(use_adaptive_spin_q_ ? 1 : 0);
   return true;
 }
 

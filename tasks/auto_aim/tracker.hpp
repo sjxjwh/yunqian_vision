@@ -39,6 +39,7 @@ private:
   Color enemy_color_;
   bool use_uvl_ekf_ = true;
   bool use_focus_roi_ = true;
+  bool use_adaptive_spin_q_ = true;
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

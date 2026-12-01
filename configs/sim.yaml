@@ -40,6 +40,7 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 150
 use_uvl_ekf: true
 use_focus_roi: true
+use_adaptive_spin_q: true  # 门控自适应角加速度过程噪声（常规目标零回归，0.4~1.8Hz 变速小陀螺自动放大 v2）
 
 #####-----aimer参数-----#####
 yaw_offset: 0
@@ -68,9 +69,9 @@ shoot_offset: 2
 fire_margin: 0.85
 max_fire_angle: 55 # degree
 # Layer 2 物理不确定度 + Layer 3 残差 MLP 距离自适应概率开火（fire_prob_thresh=0 回退固定 fire_margin）
-# 中近距 (<=3.0m) 0.70 保爆发不弱于常规；远距 (>=5.0m) 0.82 自动切换远程 Peek 保命中率与 2027 规则 eta
+# 中近距 (<=3.0m) 0.70 保爆发；远距 (>=5.0m) 0.62 避免过严卡死 6m 输出，同时过滤低概率废弹
 fire_prob_thresh: 0.70
-fire_prob_thresh_far: 0.82
+fire_prob_thresh_far: 0.62
 fire_prob_dist_near: 3.0
 fire_prob_dist_far: 5.0
 # 前哨站最大 DPS 专用火控（固定建筑匀速 2.51 rad/s，不走远距 Peek 抬升与四板步兵 MLP）

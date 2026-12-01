@@ -112,9 +112,12 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
   };
   // clang-format on
 
+  if (dt > 0.0 && dt <= 0.025) last_predict_dt_ = dt;
+
   // Piecewise White Noise Model
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   double v1, v1_z, v2;
+  double adaptive_gate = 0.0;
   if (name == ArmorName::outpost) {
     v1 = 0.5;   // 前哨站为静止建筑，仅保留微量水平过程噪声应对自身跑打/外参残差，避免远距 P 虚高
     v1_z = 0.2; // 前哨站竖直加速度方差
@@ -123,6 +126,16 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
     v1 = 8;     // 水平加速度方差：抑制云台快速跟随时图像-姿态微小错位被吸成假平动速度
     v1_z = 1;   // 竖直加速度方差：避免相邻板高度差 h 被 z/vz 吃掉
     v2 = 40;    // 角加速度方差（抑制换板时 w 剧烈甩动）
+    if (adaptive_spin_mode_ >= 1 && update_count_ >= 20) {
+      // 双门控：
+      // 1) update_count_ >= 20 跳过冷启动收敛期，确保常规匀速/平移目标 gate 严格为 0（零回归）；
+      // 2) 仅当旋转角速度出现持续变化 (w_var_ema_ > 4.5) 时才允许 NIS 辅助放大 v2；
+      // 3) 上限 360 (9x) 在 0.4~1.3Hz 变速段充分消除滞后，同时避免 1.8Hz 高频反相过冲。
+      const double alpha_excess = std::max(0.0, w_var_ema_ - 5.5);
+      const double nis_excess = (w_var_ema_ > 4.5) ? std::max(0.0, nis_ratio_ema_ - 2.6) : 0.0;
+      adaptive_gate = std::clamp(alpha_excess / 8.0 + nis_excess / 2.5, 0.0, 1.0);
+      v2 = 40.0 * (1.0 + 8.0 * adaptive_gate);
+    }
   }
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -471,6 +484,20 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
 
   Eigen::MatrixXd R = R_dig.asDiagonal();
   ekf_.update(z, H, R, h, z_subtract);
+
+  if (adaptive_spin_mode_ >= 1 && name != ArmorName::outpost && update_count_ >= 15) {
+    const double nis_ratio = ekf_.last_nis / std::max(1, z_dim);
+    nis_ratio_ema_ = (update_count_ == 15) ? nis_ratio : (0.85 * nis_ratio_ema_ + 0.15 * nis_ratio);
+    const double cur_w = ekf_.x[7];
+    if (has_prev_w_) {
+      const double dt_eff = std::clamp(last_predict_dt_, 0.005, 0.05);
+      const double raw_alpha = std::clamp((cur_w - prev_w_) / dt_eff, -50.0, 50.0);
+      w_dot_ema_ = 0.80 * w_dot_ema_ + 0.20 * raw_alpha;
+      w_var_ema_ = 0.85 * w_var_ema_ + 0.15 * std::abs(w_dot_ema_);
+    }
+    prev_w_ = cur_w;
+    has_prev_w_ = true;
+  }
 
   // 更新跟踪状态标记（取本帧代价最低的主板 id 作为 last_id）
   const int primary_id = matched.front().first;

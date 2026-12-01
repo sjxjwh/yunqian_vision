@@ -39,6 +39,7 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 use_uvl_ekf: true         # 图像平面 UVL+深度差 多观测联合更新与图像空间匹配（false=旧 YPDA）
 use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧自动扩回全图）
+use_adaptive_spin_q: true # 门控自适应角加速度过程噪声（常规目标零回归，强队变速小陀螺自动放大 v2）
 
 #####-----aimer参数-----#####
 yaw_offset: 0.0 # degree（新车联调先清零，原旧车值为 2）

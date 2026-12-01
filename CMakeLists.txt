@@ -172,6 +172,13 @@ target_link_libraries(shoot_on_move_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARG
 add_executable(fire_prob_test tests/fire_prob_test.cpp)
 target_link_libraries(fire_prob_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim sim_io tools)
 
+# 基于当前自瞄 (13D EKF + Planner 概率火控) 的小陀螺角速度曲线对抗寻优工具（含规则功率与 2000J 超电约束）。
+add_executable(spin_curve_opt tests/spin_curve_opt.cpp)
+target_link_libraries(spin_curve_opt ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim sim_io tools)
+
+# 在线 Contextual Bandit 小陀螺自适应决策（含防手打最低转速下限与平滑切臂，零第三方依赖）单元测试。
+add_executable(spin_bandit_test tests/spin_bandit_test.cpp tools/spin_bandit.cpp)
+
 # 高保真同步录制与离线回放（100Hz 图像 + 1000Hz IMU）单元测试（不依赖相机 SDK 与串口）。
 add_executable(sync_recorder_test tests/sync_recorder_test.cpp)
 target_link_libraries(sync_recorder_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} tools)
@@ -188,6 +195,7 @@ if(TBB_LIBRARY)
   target_link_libraries(uvl_tracker_test ${TBB_LIBRARY})
   target_link_libraries(shoot_on_move_test ${TBB_LIBRARY})
   target_link_libraries(fire_prob_test ${TBB_LIBRARY})
+  target_link_libraries(spin_curve_opt ${TBB_LIBRARY})
   target_link_libraries(replay_standard ${TBB_LIBRARY})
 endif()
 

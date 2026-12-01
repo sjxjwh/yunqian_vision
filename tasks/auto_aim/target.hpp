@@ -68,12 +68,23 @@ public:
 
   bool checkinit();
 
+  // 抗变速小陀螺门控自适应过程噪声（默认 0=关闭，与原版完全等价；1=门控 Adaptive Q）
+  void set_adaptive_spin_mode(int mode) { adaptive_spin_mode_ = mode; }
+  int adaptive_spin_mode() const { return adaptive_spin_mode_; }
+
 private:
   int armor_num_;
   int switch_count_;
   int update_count_;
 
   bool is_switch_, is_converged_;
+  int adaptive_spin_mode_ = 0;
+  double prev_w_ = 0.0;
+  bool has_prev_w_ = false;
+  double w_dot_ema_ = 0.0;
+  double w_var_ema_ = 0.0;
+  double nis_ratio_ema_ = 0.0;
+  double last_predict_dt_ = 0.01;
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
