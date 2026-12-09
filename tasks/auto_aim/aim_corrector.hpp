@@ -83,8 +83,8 @@ public:
   /// 新的发射事件（实机同源接口）。t_feedback 为检测到发射计数跳变的时刻；
   /// 内部出膛时刻 t_fire = t_feedback + fire_delay，并从姿态历史插值出膛 R 与 origin。
   /// stop_range 为最大有效采样距离（建议传入目标距离 - 0.15m，避免匹配撞击反弹后的弹丸）。
-  /// 返回 false 表示姿态历史不足（t_fire 超出缓冲范围），该发被丢弃。
-  bool add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range = 25.0);
+  /// 若 t_fire 暂时超出姿态历史（发射帧姿态尚未进入历史），挂起等待后续 push_pose 推进后补发。
+  void add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range = 25.0);
 
   /// 新的发射事件（显式姿态重载，保留给离线测试/已知精确出膛姿态的场景）。
   /// t_fire 已含 fire_delay；R 为发射时刻的 R_gimbal2world；
@@ -130,6 +130,8 @@ private:
     double max_range = 0;
     bool has_match = false;
     cv::Point2f match_obs, match_sim;
+    // 可视化弹道缓存：出膛时一次性积分 [t] -> (r, z)，避免 draw 每帧重复 RK4（每发弹丸出膛参数不变）。
+    std::vector<std::pair<double, Eigen::Vector2d>> traj_cache;  // (t, (r, z))
   };
   struct Result
   {
@@ -145,12 +147,18 @@ private:
     Eigen::Quaterniond q;      // R_gimbal2world 对应的四元数（归一化）
     Eigen::Vector3d origin;    // 出膛点（云台相对系）；z 为 NaN 表示未显式给出
   };
+  struct PendingShot
+  {
+    Clock::time_point t_feedback;
+    double v0, k, stop_range;
+  };
 
   mutable std::mutex mtx_;
   BulletDetector det_;
   std::deque<Shot> shots_;
   std::deque<Result> results_;
-  std::deque<PoseSample> poses_;  // 姿态历史环形缓冲（按时间单调）
+  std::deque<PoseSample> poses_;            // 姿态历史环形缓冲（按时间单调）
+  std::vector<PendingShot> pending_shots_;  // 姿态历史暂未覆盖、等待补发的发射请求
   std::vector<BulletBlob> last_blobs_;
   std::vector<BulletBlob> matched_prev_;  // 上一帧配对上的检测，给帧差免检
   std::vector<cv::Rect> last_rois_;

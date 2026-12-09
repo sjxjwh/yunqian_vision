@@ -399,6 +399,15 @@ int main(int argc, char * argv[])
         corrector->clear();
         return nlohmann::json{{"ok", true}, {"msg", "已清空弹道闭环样本"}}.dump();
       }
+      if (path == "api/corrector/zero_offset") {
+        // 直接把 planner/aimer 的 yaw/pitch 零偏归零（用于清除误应用的假偏差）
+        auto & rp = tools::RuntimeParams::instance();
+        rp.set("aimer.yaw_offset", 0.0);
+        rp.set("aimer.pitch_offset", 0.0);
+        rp.set("planner.yaw_offset", 0.0);
+        rp.set("planner.pitch_offset", 0.0);
+        return nlohmann::json{{"ok", true}, {"msg", "已将 yaw/pitch 零偏归零"}}.dump();
+      }
       if (path.rfind("api/corrector/auto", 0) == 0) {
         const bool on = (path.find("v=1") != std::string::npos);
         tools::RuntimeParams::instance().set("corrector.auto_apply", on ? 1.0 : 0.0);
@@ -699,9 +708,11 @@ int main(int argc, char * argv[])
           const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
           if (corrector && sim_new_shots > 0) {
-            // 实机同源：发射反馈时刻用视觉图像线程时间基准（camera.timestamp_ns 与姿态历史同源），
-            // 不用本线程 est_sim_ts_ns 外推时间，避免两线程时间基准不一致在云台转动时放大出膛相位误差。
-            const auto t_feedback = sim_tp(camera.timestamp_ns());
+            // 实机同源：发射反馈时刻用 runtime_state 自带的发射帧时间戳 sim_rt.timestamp_ns
+            // （与该帧弹丸出膛的 gimbal.rotation、姿态历史中该帧姿态同一 frame_stamp），
+            // 不用 camera.timestamp_ns()（视觉当前帧时刻，可能比发射帧晚 0~2 帧，
+            // 敌方旋转时这几帧时间差 × 云台角速度 = yaw 振荡偏差）。
+            const auto t_feedback = sim_tp(sim_rt.timestamp_ns);
             const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
             for (int i = 0; i < sim_new_shots; ++i)
               corrector->add_shot(t_feedback, bullet_speed, air_k, stop_r);
@@ -871,10 +882,20 @@ int main(int argc, char * argv[])
   }
 
   auto last_vis_tp = std::chrono::steady_clock::time_point{};
+  double vision_fps_ema = 0.0;
   while (!exiter.exit()) {
     camera.read(img, timestamp);
     if (exiter.exit()) break;
     const auto t_after_read = std::chrono::steady_clock::now();
+    // 视觉主循环实测帧率（帧间隔 EMA），供网页相机画面左上角显示；同时供 profile vis_dt 复用
+    const double vis_dt_s = (last_vis_tp.time_since_epoch().count() > 0)
+                              ? tools::delta_time(t_after_read, last_vis_tp)
+                              : 0.0;
+    if (vis_dt_s > 1e-4 && vis_dt_s < 0.5) {
+      const double fps = 1.0 / vis_dt_s;
+      vision_fps_ema = (vision_fps_ema <= 0.0) ? fps : (0.9 * vision_fps_ema + 0.1 * fps);
+    }
+    last_vis_tp = t_after_read;
     auto q = camera.gimbal_quaternion();
 
     solver.set_R_gimbal2world(q);
@@ -924,10 +945,7 @@ int main(int argc, char * argv[])
       using Ms = std::chrono::duration<double, std::milli>;
       const auto rt = camera.last_read_timing();
       std::lock_guard<std::mutex> lk(prof.mtx);
-      if (last_vis_tp.time_since_epoch().count() > 0) {
-        prof.vis_dt_ms.push_back(Ms(t_after_read - last_vis_tp).count());
-      }
-      last_vis_tp = t_after_read;
+      if (vis_dt_s > 1e-4) prof.vis_dt_ms.push_back(vis_dt_s * 1000.0);
       prof.pace_ms.push_back(rt.pace_ms);
       prof.wait_ms.push_back(rt.wait_ms);
       prof.recv_ms.push_back(rt.recv_ms);
@@ -958,6 +976,7 @@ int main(int argc, char * argv[])
     tools::ViewerFrame view;
     if (need_view) {
       view.stamp_ns = camera.timestamp_ns();
+      view.vision_fps = vision_fps_ema;
       view.gimbal_yaw = gimbal_ypr[0];
       view.gimbal_pitch = gimbal_ypr[1];
       view.muzzle_yaw = muzzle_ypr[0];
@@ -1108,11 +1127,13 @@ int main(int argc, char * argv[])
     const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
     if (corrector && sim_new_shots > 0) {
-      // 实机同源：发射反馈时刻即当前图像仿真时间，姿态由 AimCorrector 按 fire_delay 回溯历史
+      // 实机同源：发射反馈时刻用 runtime_state 发射帧时间戳 sim_rt.timestamp_ns（与出膛姿态同帧），
+      // 姿态由 AimCorrector 按 fire_delay 回溯历史；不用当前帧 img_sim_tp（可能比发射帧晚）
+      const auto t_feedback = sim_tp(sim_rt.timestamp_ns);
       const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
       for (int i = 0; i < sim_new_shots; ++i)
-        corrector->add_shot(img_sim_tp, bullet_speed, air_k, stop_r);
-      last_corr_shot = img_sim_tp;
+        corrector->add_shot(t_feedback, bullet_speed, air_k, stop_r);
+      last_corr_shot = t_feedback;
     }
 
     const bool active_control = command.control && sim_following;

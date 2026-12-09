@@ -229,7 +229,7 @@
     <div class="card">
       <canvas id="view" class="card-canvas"></canvas>
       <div class="hud-top">
-        <div class="hud-chip">相机感知与投影</div>
+        <div class="hud-chip">相机感知与投影 <span id="camFps" class="mono" style="color:var(--green); margin-left:6px;">--</span></div>
         <div class="hud-chip">
           <span class="leg-item"><span class="sw" style="background:var(--green)"></span>锁定板</span>
           <span class="leg-item"><span class="sw" style="background:var(--red)"></span>预测板</span>
@@ -474,6 +474,7 @@ const kpiRms = document.getElementById('kpiRms');
 const kpiFire = document.getElementById('kpiFire');
 const kpiFirePill = document.getElementById('kpiFirePill');
 const btnResetCam = document.getElementById('btnResetCam');
+const camFps = document.getElementById('camFps');
 
 const view = document.getElementById('view');
 const vctx = view.getContext('2d');
@@ -604,6 +605,12 @@ ws.onclose = () => {
 
 function updateTopBar(s) {
   const m = s.metrics || { shots: 0, hits: 0, resolved: 0, hit_rate: 0, yaw_err_rms: 0 };
+  // 相机画面左上角：视觉实测帧率（低于 90 标红提醒）
+  const vfps = s.vision_fps || 0;
+  if (vfps > 0) {
+    camFps.textContent = `${vfps.toFixed(1)} FPS`;
+    camFps.style.color = vfps < 90 ? 'var(--red)' : 'var(--green)';
+  }
   if (s.tracked) {
     const w = s.target_w !== undefined ? ` · ω ${s.target_w.toFixed(1)}` : '';
     kpiTarget.textContent = `${s.target}${w}`;

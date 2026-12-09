@@ -310,6 +310,7 @@ void WebViewer::publish(const cv::Mat & bgr, const ViewerFrame & frame)
     {"bullets", bullets},
     {"hit_events", hit_events},
     {"corrector", corrector_val},
+    {"vision_fps", frame.vision_fps},
   };
 
   std::lock_guard<std::mutex> lock(impl_->mutex);
