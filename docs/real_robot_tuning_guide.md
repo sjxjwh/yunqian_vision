@@ -98,9 +98,9 @@
 
 ---
 
-## 3. 第三步：端到端云台系统辨识（SysID）
+## 3. 第三步：三阶段端到端云台系统辨识（SysID）
 
-目的：定量测出当前电控参数下的**纯延迟 `tau_d`、带宽 `wn`、阻尼比 `zeta`、有效峰值加速度**，避免盲猜。
+目的：按“**零直流反码重复 PRBS 激励 → Welch 非参数频响/相干度/传感器自检 → 参数拟合 + 复频响反查 + 6 项质量门控**”三阶段流程，定量测出当前电控参数下的**纯延迟 `tau_d`、带宽 `wn`、阻尼比 `zeta`、有效峰值加速度**，避免盲猜与“高 $R^2$ 骗局”。（详细方法论与电控侧 $J, B$ 辨识协作清单见 `.agents/skills/gimbal-sysid/SKILL.md`。）
 
 ### 3.1 实机一键辨识
 
@@ -109,25 +109,30 @@
 cmake --build build --target real_gimbal_sysid -j$(nproc)
 
 # 2. 安全前提：关闭摩擦轮、清空云台四周障碍物、随时准备拨出 AUTO_AIM 或 Ctrl+C 急停
-# 3. 按当前机器人机械限位执行（以三号步兵为例）
+# 3. 按当前机器人机械限位执行（默认 --mode full：阶跃 + 扫频 + 2 周期零直流 PRBS）
 ./tools/run_real_sysid.sh configs/standard3.yaml \
-  --bus gimbal \
+  --bus gimbal --mode full --axis both \
   --yaw-min -30 --yaw-max 30 \
   --pitch-min -15 --pitch-max 15 \
   --yaw-amp 12 --pitch-amp 6 \
+  --prbs-yaw-amp 4 --prbs-pitch-amp 2.5 \
   --rate 100
 ```
 
-> 仿真端对应工具：`./build/sim_gimbal_sysid -o=/tmp/opencode/gimbal_sysid.csv configs/sim.yaml` + `python3 tools/fit_gimbal_tf.py /tmp/opencode/gimbal_sysid.csv`。
+> 仿真端对应工具：`./build/sim_gimbal_sysid -m=full -o=/tmp/opencode/gimbal_sysid.csv configs/sim.yaml` + `python3 tools/fit_gimbal_tf.py /tmp/opencode/gimbal_sysid.csv`；离线正反例自测：`python3 tests/sysid_fit_test.py`。
 
-### 3.2 如何解读辨识结果
+### 3.2 如何解读三阶段辨识结果
 
 | 指标 | 健康参考值 | 异常信号与处理 |
 |---|---|---|
-| 拟合 `R²` | `> 0.94` | `< 0.90` 说明存在限位碰撞、机械卡滞、掉帧或符号接反，需先排查再调参 |
+| 质量门控状态 | `[PASS]` | `[REJECT]` 时按 `fail_reasons` 逐项排查，切勿直接写入 YAML |
+| 平均相干度 $\bar{\gamma}^2$ | `> 0.85`（门限 `0.50`） | 过低说明噪声大、机械卡滞或测试中有人碰车 |
+| 角度-角速度一致性 $(\alpha, \text{corr})$ | $\alpha \in [0.85, 1.15]$, $\text{corr} > 0.95$ | $\alpha < 0$ 为符号反接；$|\alpha| < 0.75$ 为角速度滤波过度衰减或标度错误 |
+| 复频响误差 `frf_match_err_pct` | `< 15%`（告警 `20%`，拒收 `35%`） | 低频（`≤ 1.6 Hz`）偏大提示库仑摩擦/死区；高频偏大提示未建模共振或延迟错拍 |
+| 拟合 `R²` | `> 0.94`（门限 `0.80`） | `< 0.90` 说明存在限位碰撞、机械卡滞、掉帧或符号接反 |
 | `zeta`（阻尼比） | `0.65 ~ 1.0` | `< 0.55` 说明电控位置环欠阻尼，切板容易振铃，应让电控加阻尼或视觉禁用逆模型前馈 |
-| `tau_d`（纯延迟） | 实机 `15–30 ms`；仿真 `40–60 ms` | 过大说明通信/采集链路积压缓冲 |
-| 有效峰值加速度 | 供 `max_yaw_acc / max_pitch_acc` 取 `70%–85%` 安全裕度 | 不要超过电机额定力矩/惯量上限，防止电流饱和 |
+| `tau_d`（纯延迟） | 实机 `15–30 ms`；仿真 `40–60 ms` | 与免模型 `peak_lag_ms` 对照；过大说明通信/采集链路积压缓冲 |
+| 有效峰值加速度 | 供 `max_yaw_acc / max_pitch_acc` 取 `70%–85%` 安全裕度 | 不要超过电机额定力矩/惯量上限，防止电流饱和（限幅饱和须 `< 5%`） |
 
 ### 3.3 实测基准对照（参考）
 

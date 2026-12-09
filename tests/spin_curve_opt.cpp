@@ -1,10 +1,16 @@
+#include <pthread.h>
+#include <sched.h>
+
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -13,6 +19,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "io/sim/sim_gimbal_model.hpp"
@@ -47,6 +54,9 @@ struct PowerConfig
   double w_min = 1.0;            // 安全底线 (rad/s，防近停/反转)；防手打由人手操作手群体尾部计伤决定
   double w_max = 12.566;         // 规则/云台耦合上限: 2 rev/s (12.566 rad/s = 120 rpm)
   double alpha_max = 45.0;       // 机械结构友好型底盘角加速度上限 (rad/s^2)
+  bool steady_power_cap = false; // 稳态功率 (alpha=0, a_trans=0) 每时刻 <= p_limit_w，对齐电控按稳态模型预测限幅
+  double ec_budget_w = 0.0;      // 电控内部功率预算上限 (W)，--level 查表结果取二者较小，0 不启用
+  bool spin_in_place = false;    // 只允许原地小陀螺（串腿差速底盘不边转边平移）
   double jerk_max = 180.0;       // 角加加速度 (Jerk) 上限 (rad/s^3)，防止高频震荡损伤减速箱/同步带
   double max_f0_hz = 1.0;        // 最大基础调制频率 (Hz)，2阶谐波总带宽 <= 2.0 Hz
   // 云台 Yaw 约束（超电不给云台供电！3号步兵实测：额定 3 Nm、额定转速 120 rpm，含同步带余量）
@@ -65,6 +75,9 @@ struct PowerConfig
   double trans_kv1 = 8.0;        // 平动滚阻/摩擦线性系数 (W / (m/s))
   double trans_kv2 = 4.0;        // 平动二次阻尼/铜损系数 (W / (m/s)^2)
   double trans_ka = 0.6;         // 平动加减速电机铜损系数 (W / (m/s^2)^2)
+  double trans_vw_c11 = 0.0;     // 平动-旋转耦合功耗系数 c11*|v*w| (W / (m/s * rad/s))
+  double half_track_m = 0.2036;  // 半轮距 (m)，用于串腿外轮速度安全互锁 |v| + |w|*d <= wheel_safe_mps
+  double wheel_safe_mps = 0.0;   // 外轮安全速度上限 (m/s)，0 表示不启用
   double self_move_v = 0.0;      // 我方侧向往复平移峰值速度 (m/s)，0 表示原地旋转
   double self_move_f = 0.35;     // 我方侧向往复频率 (Hz，周期 ~2.86 s)
   double enemy_move_v = 0.0;     // 敌方侧向往复平移峰值速度 (m/s)，0 表示原地旋转
@@ -160,8 +173,13 @@ struct OptConfig
   bool bench_bipolar = false;          // 实测对比单向变速 vs 非对称双波峰正弦（过零停留时间约束）
   bool bench_manual = false;           // 人手操作手对手 vs EKF 对手：不同匀速/变速曲线下的命中对比
   double duration_s = 5.0;
-  int iters = 100;
+  int iters = 100;                     // CMA-ES 代数上限（满足收敛判据提前停止）
+  int popsize = 16;                    // CMA-ES 每代候选曲线数，整代批量并行评估
+  std::vector<double> eval_curve;      // --eval-curve 给定曲线 [w0, f0, b1, a2, b2]，非空时跳过寻优
+  int eval_seeds = 1;                  // 每条曲线评估的仿真种子组数（取平均削平目标函数尖点）
   uint32_t seed = 2027;
+  int threads = 0;                     // evaluate_curve 并行线程数，0 = 进程允许的全部 CPU
+  std::vector<int> cpus;               // 线程绑核列表（main 中由 sched_getaffinity 填充）
   bool test_mode = false;
   PowerConfig power;
   ManualAimConfig manual;              // --bench-manual 的标称操作手
@@ -242,6 +260,13 @@ double lookup_2027_infantry_power_limit(const std::string & chassis_type, int le
   static constexpr double kHpFirst[10] = {45, 50, 55, 60, 65, 70, 75, 80, 90, 100};
   const int idx = std::clamp(level, 1, 10) - 1;
   return (chassis_type == "hp") ? kHpFirst[idx] : kPowerFirst[idx];
+}
+
+// 规则表功率上限与电控内部预算取较小值
+double effective_power_limit(const OptConfig & opt, int level)
+{
+  const double rule = lookup_2027_infantry_power_limit(opt.chassis_type, level);
+  return opt.power.ec_budget_w > 1e-6 ? std::min(rule, opt.power.ec_budget_w) : rule;
 }
 
 // 2027 规则手册 §5.5.2 表 5-17：步兵机器人上限血量 (HP)
@@ -381,7 +406,7 @@ double compute_chassis_power(
   if (std::abs(v_trans) > 1e-6 || std::abs(a_trans) > 1e-6) {
     const double p_t_stat =
       cfg.trans_kv1 * std::abs(v_trans) + cfg.trans_kv2 * v_trans * v_trans +
-      cfg.trans_ka * a_trans * a_trans;
+      cfg.trans_vw_c11 * std::abs(v_trans * omega) + cfg.trans_ka * a_trans * a_trans;
     const double p_t_inert = cfg.chassis_mass_kg * v_trans * a_trans;
     const double p_t_dyn = (p_t_inert >= 0.0) ? p_t_inert : (cfg.regen_eff * p_t_inert);
     p_trans = std::max(0.0, p_t_stat + p_t_dyn);
@@ -456,6 +481,13 @@ PowerTrace simulate_power(const SpinCurve & curve, double duration_s, const Powe
       pt.feasible = false;
       pt.violation += (std::abs(jerk) - cfg.jerk_max) * 0.1 * dt;
     }
+    if (cfg.wheel_safe_mps > 1e-6) {
+      const double v_outer = std::abs(vy_m) + std::abs(w) * cfg.half_track_m;
+      if (v_outer > cfg.wheel_safe_mps) {
+        pt.feasible = false;
+        pt.violation += (v_outer - cfg.wheel_safe_mps) * 10.0 * dt;
+      }
+    }
 
     // 云台 Yaw 力矩预算与拖偏同口径：(yaw_j * yaw_ff_err + yaw_rotor_j) * |a|
     const double over_rated = std::max(0.0, std::abs(w) - cfg.yaw_w_rated);
@@ -466,6 +498,15 @@ PowerTrace simulate_power(const SpinCurve & curve, double duration_s, const Powe
     if (yaw_tau_disturb > yaw_tau_budget) {
       pt.feasible = false;
       pt.violation += (yaw_tau_disturb - yaw_tau_budget) * 10.0 * dt;
+    }
+
+    if (cfg.steady_power_cap) {
+      // 电控按稳态模型 c0..c11 预测功率并压指令，惯性项不参与，故稳态部分超限的波峰会被削平
+      const double p_ss = compute_chassis_power(w, 0.0, cfg, vy_m, 0.0);
+      if (p_ss > cfg.p_limit_w) {
+        pt.feasible = false;
+        pt.violation += (p_ss - cfg.p_limit_w) * 0.2 * dt;
+      }
     }
 
     const double p = compute_chassis_power(w, a, cfg, vy_m, ay_m);
@@ -1033,49 +1074,105 @@ SimRunOut run_manual_aim_sim(
   return out;
 }
 
-EvalResult evaluate_curve(
-  const SpinCurve & curve, const OptConfig & opt, const auto_aim::Solver & solver,
-  const std::vector<AdversaryVariant> & variants)
+// 进程允许运行的 CPU 列表（受 taskset 限制）
+std::vector<int> allowed_cpus()
+{
+  std::vector<int> cpus;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+      if (CPU_ISSET(c, &set)) cpus.push_back(c);
+    }
+  }
+  return cpus;
+}
+
+void pin_current_thread(int cpu)
+{
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+// 并行执行 fn(0..n-1)：主线程绑 cpus[0] 并参与计算，其余线程依次绑 cpus[1..]。
+// 每个线程固定单核：本机 i9-14900HX 在 P 核间迁移会清 MXCSR 异常屏蔽位触发 SIGFPE
+void parallel_for(size_t n, const OptConfig & opt, const std::function<void(size_t)> & fn)
+{
+  const size_t n_threads = std::min(n, static_cast<size_t>(std::max(1, opt.threads)));
+  if (n_threads <= 1 || opt.cpus.empty()) {
+    for (size_t k = 0; k < n; ++k) fn(k);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::vector<std::exception_ptr> errors(n_threads);
+  auto work = [&](size_t t) {
+    try {
+      for (size_t k = next++; k < n; k = next++) fn(k);
+    } catch (...) {
+      errors[t] = std::current_exception();
+      next = n;
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(n_threads - 1);
+  for (size_t t = 1; t < n_threads; ++t) {
+    pool.emplace_back([&, t] {
+      pin_current_thread(opt.cpus[t % opt.cpus.size()]);
+      work(t);
+    });
+  }
+  work(0);
+  for (auto & th : pool) th.join();
+  for (auto & e : errors) {
+    if (e) std::rethrow_exception(e);
+  }
+}
+
+// 对 2 个均匀错开初始角度与曲线时间初相取平均，防止一阶/二阶谐波相位过拟合
+constexpr std::array<double, 2> kInitThetas = {0.2, 0.2 + M_PI / 4.0};
+
+// 多种子评估时各组仿真种子的间隔（质数，远大于单组内 i/p/j 偏移与还手 +7919，组间不重叠）
+constexpr uint32_t kEvalSeedStride = 104729;
+
+// 一条曲线评估所需的全部仿真在批量任务表中的下标；样本维 = 种子组 s × 相位 p，下标 s * 2 + p
+struct CurveJobs
+{
+  std::vector<std::vector<int>> enemy_job;               // [变体][样本] 敌方打我
+  std::vector<std::vector<int>> my_job;                  // [变体][样本] 我方还手
+  std::vector<std::vector<std::vector<int>>> manual_job; // [变体][操作手][样本] 人手打我
+};
+
+EvalResult aggregate_curve(
+  const SpinCurve & curve, const OptConfig & opt, const std::vector<AdversaryVariant> & variants,
+  const CurveJobs & cj, const std::vector<SimRunOut> & results)
 {
   EvalResult agg;
   agg.power = simulate_power(curve, opt.duration_s, opt.power);
-
-  // 对 2 个均匀错开初始角度与曲线时间初相取平均，防止一阶/二阶谐波相位过拟合
-  const std::array<double, 2> init_thetas = {0.2, 0.2 + M_PI / 4.0};
-  const double period_s = 1.0 / std::max(0.1, curve.f0);
-  const std::array<double, 2> t_offsets = {0.0, 0.25 * period_s};
   agg.max_low_dwell_s = longest_low_speed_dwell(curve, kLowSpeedRadps);
   int count = 0;
   int ekf_count = 0;
   bool has_manual = false;
 
+  const size_t n_samples = kInitThetas.size() * static_cast<size_t>(std::max(1, opt.eval_seeds));
   for (size_t i = 0; i < variants.size(); ++i) {
     if (variants[i].manual_aim) {
       // 人手对手：对操作手群体逐人取相位平均命中，再取最强 hand_tail_frac 部分的均值（防方差尾部而非平均水平）
       has_manual = true;
       std::vector<double> op_hits(opt.operators.size(), 0.0);
       for (size_t j = 0; j < opt.operators.size(); ++j) {
-        for (size_t p = 0; p < init_thetas.size(); ++p) {
-          const uint32_t sd = opt.seed + static_cast<uint32_t>(i * 131 + p * 977 + j * 53);
-          op_hits[j] += run_manual_aim_sim(
-                          curve, opt, opt.operators[j], variants[i], init_thetas[p], sd,
-                          t_offsets[p], opt.power.self_move_v, opt.power.self_move_f,
-                          opt.power.enemy_move_v, opt.power.enemy_move_f)
-                          .sim_hits_per_s /
-                        static_cast<double>(init_thetas.size());
+        for (size_t q = 0; q < n_samples; ++q) {
+          op_hits[j] += results[cj.manual_job[i][j][q]].sim_hits_per_s /
+                        static_cast<double>(n_samples);
         }
       }
       agg.manual_tail_hits_per_s =
         std::max(agg.manual_tail_hits_per_s, tail_mean(op_hits, opt.hand_tail_frac));
     }
-    for (size_t p = 0; p < init_thetas.size(); ++p) {
-      const uint32_t sd = opt.seed + static_cast<uint32_t>(i * 131 + p * 977);
+    for (size_t q = 0; q < n_samples; ++q) {
       if (!variants[i].manual_aim) {
-        // 敌方打我：target 是我方 (self_move)，shooter 是敌方 (enemy_move)
-        const auto r = run_closed_loop_sim(
-          curve, nullptr, opt, solver, variants[i], init_thetas[p], sd, t_offsets[p],
-          opt.power.self_move_v, opt.power.self_move_f, opt.power.enemy_move_v,
-          opt.power.enemy_move_f, variants[i].adaptive_spin_mode);
+        const auto & r = results[cj.enemy_job[i][q]];
         agg.fire_duty += r.fire_duty;
         agg.mean_p_hit += r.mean_p_hit;
         agg.hit_flux += r.hit_flux;
@@ -1085,14 +1182,7 @@ EvalResult evaluate_curve(
       }
 
       if (!opt.raw_dps) {
-        SpinCurve enemy_curve;
-        enemy_curve.w0 = opt.power.enemy_spin_w;
-        enemy_curve.f0 = 0.8;
-        // 我方还手：target 是敌方 (enemy_move)，shooter 是我方 (self_move)，使用我方最新 Mode 1 视觉
-        const auto mr = run_closed_loop_sim(
-          enemy_curve, &curve, opt, solver, variants[i], init_thetas[p] + 0.3, sd + 7919,
-          t_offsets[p], opt.power.enemy_move_v, opt.power.enemy_move_f, opt.power.self_move_v,
-          opt.power.self_move_f, 1);
+        const auto & mr = results[cj.my_job[i][q]];
         agg.my_fire_duty += mr.fire_duty;
         agg.my_hit_rate += mr.sim_hit_rate;
         agg.my_hits_per_s += mr.sim_hits_per_s;
@@ -1138,6 +1228,105 @@ EvalResult evaluate_curve(
   return agg;
 }
 
+// 批量评估：所有曲线的全部独立仿真进同一个任务表并行执行，再逐条按原串行顺序汇总
+// （累加顺序不变，结果与单线程逐位一致）。闭环 EKF 仿真最重，全部先入队便于负载均衡
+std::vector<EvalResult> evaluate_curves(
+  const std::vector<SpinCurve> & curves, const OptConfig & opt, const auto_aim::Solver & solver,
+  const std::vector<AdversaryVariant> & variants)
+{
+  SpinCurve enemy_curve;
+  enemy_curve.w0 = opt.power.enemy_spin_w;
+  enemy_curve.f0 = 0.8;
+
+  // 每条曲线在 eval_seeds 组仿真种子 × 2 个初相位上取平均；第 0 组种子与单种子评估完全一致
+  const size_t n_seeds = static_cast<size_t>(std::max(1, opt.eval_seeds));
+  const size_t n_samples = kInitThetas.size() * n_seeds;
+  std::vector<std::function<SimRunOut()>> jobs;
+  std::vector<CurveJobs> cjs(curves.size());
+  for (size_t c = 0; c < curves.size(); ++c) {
+    const SpinCurve * cur = &curves[c];
+    const double period_s = 1.0 / std::max(0.1, cur->f0);
+    const std::array<double, 2> t_offsets = {0.0, 0.25 * period_s};
+    auto & cj = cjs[c];
+    cj.enemy_job.assign(variants.size(), std::vector<int>(n_samples, -1));
+    cj.my_job.assign(variants.size(), std::vector<int>(n_samples, -1));
+    cj.manual_job.resize(variants.size());
+    for (size_t i = 0; i < variants.size(); ++i) {
+      for (size_t q = 0; q < n_samples; ++q) {
+        const size_t s = q / kInitThetas.size();
+        const size_t p = q % kInitThetas.size();
+        const uint32_t sd =
+          opt.seed + static_cast<uint32_t>(s * kEvalSeedStride + i * 131 + p * 977);
+        const double th = kInitThetas[p];
+        const double toff = t_offsets[p];
+        if (!variants[i].manual_aim) {
+          // 敌方打我：target 是我方 (self_move)，shooter 是敌方 (enemy_move)
+          cj.enemy_job[i][q] = static_cast<int>(jobs.size());
+          jobs.push_back([&opt, &solver, &variants, cur, i, th, sd, toff] {
+            return run_closed_loop_sim(
+              *cur, nullptr, opt, solver, variants[i], th, sd, toff, opt.power.self_move_v,
+              opt.power.self_move_f, opt.power.enemy_move_v, opt.power.enemy_move_f,
+              variants[i].adaptive_spin_mode);
+          });
+        }
+        if (!opt.raw_dps) {
+          // 我方还手：target 是敌方 (enemy_move)，shooter 是我方 (self_move)，使用我方最新 Mode 1 视觉
+          cj.my_job[i][q] = static_cast<int>(jobs.size());
+          jobs.push_back([&opt, &solver, &variants, &enemy_curve, cur, i, th, sd, toff] {
+            return run_closed_loop_sim(
+              enemy_curve, cur, opt, solver, variants[i], th + 0.3, sd + 7919, toff,
+              opt.power.enemy_move_v, opt.power.enemy_move_f, opt.power.self_move_v,
+              opt.power.self_move_f, 1);
+          });
+        }
+      }
+    }
+  }
+  for (size_t c = 0; c < curves.size(); ++c) {
+    const SpinCurve * cur = &curves[c];
+    const double period_s = 1.0 / std::max(0.1, cur->f0);
+    const std::array<double, 2> t_offsets = {0.0, 0.25 * period_s};
+    for (size_t i = 0; i < variants.size(); ++i) {
+      if (!variants[i].manual_aim) continue;
+      auto & mj = cjs[c].manual_job[i];
+      mj.assign(opt.operators.size(), std::vector<int>(n_samples, -1));
+      for (size_t j = 0; j < opt.operators.size(); ++j) {
+        for (size_t q = 0; q < n_samples; ++q) {
+          const size_t s = q / kInitThetas.size();
+          const size_t p = q % kInitThetas.size();
+          const uint32_t sd =
+            opt.seed + static_cast<uint32_t>(s * kEvalSeedStride + i * 131 + p * 977 + j * 53);
+          const double th = kInitThetas[p];
+          const double toff = t_offsets[p];
+          mj[j][q] = static_cast<int>(jobs.size());
+          jobs.push_back([&opt, &variants, cur, i, j, th, sd, toff] {
+            return run_manual_aim_sim(
+              *cur, opt, opt.operators[j], variants[i], th, sd, toff, opt.power.self_move_v,
+              opt.power.self_move_f, opt.power.enemy_move_v, opt.power.enemy_move_f);
+          });
+        }
+      }
+    }
+  }
+
+  std::vector<SimRunOut> results(jobs.size());
+  parallel_for(jobs.size(), opt, [&](size_t k) { results[k] = jobs[k](); });
+
+  std::vector<EvalResult> out;
+  out.reserve(curves.size());
+  for (size_t c = 0; c < curves.size(); ++c) {
+    out.push_back(aggregate_curve(curves[c], opt, variants, cjs[c], results));
+  }
+  return out;
+}
+
+EvalResult evaluate_curve(
+  const SpinCurve & curve, const OptConfig & opt, const auto_aim::Solver & solver,
+  const std::vector<AdversaryVariant> & variants)
+{
+  return evaluate_curves({curve}, opt, solver, variants).front();
+}
+
 void print_eval(const std::string & label, const SpinCurve & c, const EvalResult & r)
 {
   std::cout << std::fixed << std::setprecision(2)
@@ -1154,8 +1343,10 @@ void print_eval(const std::string & label, const SpinCurve & c, const EvalResult
             << r.manual_tail_hits_per_s << "hits/s | |w|<" << kLowSpeedRadps
             << " 最长停留=" << std::setprecision(3) << r.max_low_dwell_s << "s\n"
             << std::setprecision(2);
-  std::cout << "  w0=" << c.w0 << " f0=" << c.f0 << " Hz | b1=" << c.b[0]
-            << " h2=(" << c.a[1] << "," << c.b[1] << ")\n";
+  // 曲线参数保留 4 位：目标函数对参数很敏感，2 位小数复算可差 0.6 hits/s
+  std::cout << std::setprecision(4) << "  w0=" << c.w0 << " f0=" << c.f0 << " Hz | b1=" << c.b[0]
+            << " h2=(" << c.a[1] << "," << c.b[1] << ")\n"
+            << std::setprecision(2);
 }
 
 bool export_csv(const std::string & path, const SpinCurve & curve, const OptConfig & opt)
@@ -1192,6 +1383,7 @@ void print_usage(const char * prog)
     << "  --chassis-type <t>   2027 步兵底盘类型: power (功率优先) | hp (血量优先)\n"
     << "  --level <1..10>      按 2027 规则表 5-17 自动设置对应等级底盘功率上限\n"
     << "  --all-levels         批量扫描 1..10 级，生成各等级最优小陀螺参数表\n"
+    << "  --serial-leg         三号串联腿步兵预设：70 W + 2000 J 超电 (放电 <= 100 W)、角加速度 16 rad/s^2、仅原地小陀螺\n"
     << "  --p-limit <W>        手动指定底盘功率上限 (默认 80.0 W)\n"
     << "  --cap-max <J>        超级电容容量 (默认 2000.0 J)\n"
     << "  --cap-min <J>        超级电容保护下限 (默认 200.0 J)\n"
@@ -1202,7 +1394,12 @@ void print_usage(const char * prog)
     << "  --alpha-max <rad/s2> 底盘角加速度上限 (默认 45.0 rad/s^2)\n"
     << "  --jerk-max <rad/s3>  角加加速度上限 (默认 180.0 rad/s^3，防高频震荡)\n"
     << "  --max-f0 <Hz>        最大调制基频 (默认 1.0 Hz，2阶谐波总带宽<=2.0Hz)\n"
-    << "  --iters <N>          进化寻优迭代次数 (默认 100)\n"
+    << "  --iters <N>          CMA-ES 代数上限 (默认 100，收敛或连续 30 代无改进提前停止)\n"
+    << "  --popsize <N>        CMA-ES 每代候选曲线数 (默认 16)\n"
+    << "  --seed <N>           仿真噪声/操作手群体/寻优随机种子 (默认 2027)\n"
+    << "  --eval-seeds <N>     每条曲线在 N 组仿真种子上取平均 (默认 1；寻优建议 3，耗时约 N 倍)\n"
+    << "  --eval-curve <w0,f0,b1,a2,b2>  跳过寻优，只评估给定曲线与匀速基准 (可配合 --seed / --eval-dists)\n"
+    << "  --threads <N>        仿真评估并行线程数 (默认 = 允许的 CPU 数，可用 taskset 限定；每线程固定单核)\n"
     << "  --duration <s >      单次仿真评估时长 (默认 5.0 s)\n"
     << "  --no-sustainable     允许期末超电能量净消耗（爆发模式）\n"
     << "  --raw-dps            去掉概率火控门槛，直接按真实 3D 物理命中 DPS 寻优\n"
@@ -1226,8 +1423,46 @@ void print_usage(const char * prog)
     << "  --test               快速离线自检模式（验证约束与优化收益）\n";
 }
 
+// 三号串联腿步兵预设（参数取自 27-wheel-leg-wbc-feat-contact-joint-detect @ chassis 0aad8d7 的
+// chassis_params.h + physical_profile_20260921.h）
+// 功率模型对齐 MIT 轮力矩功率分配：母线功率 Στω + k_cu·Στ² + idle；
+// 裁判功率 70 W，超出部分由超电补（最大放电 100 W，轮侧最多 170 W），低于 70 W 时富余功率给超电充电
+void apply_serial_leg_preset(PowerConfig & p)
+{
+  p.p_limit_w = 70.0;                // CHASSIS_POWER_BASE_LIMIT_W（含平衡功率）
+  p.ec_budget_w = 70.0;              // 能量反馈未接入，P_max 恒为基准值，不随等级上浮
+  p.cap_max_j = 2000.0;              // 超电总容量
+  p.cap_init_j = 2000.0;
+  p.p_cap_max_w = 100.0;             // 超电最大放电功率
+  p.steady_power_cap = false;        // 旧稳态指令限幅 CHASSIS_POWER_ENABLE=0（2026-11-13 起立排查临时关闭），恢复后改 true
+  p.regen_eff = 0.65;                // CHASSIS_MIT_WHEEL_REGEN_EFF
+  p.p0_w = 4.0 + 3.0;                // CHASSIS_MIT_WHEEL_IDLE_W (4 W) + 小陀螺微劈叉残余平衡功耗余量 (~3W，估计值)
+  p.kf = 3.755907;                   // c6（开源文档系数，本车尚未辨识）
+  p.kd = 0.287786;                   // c8
+  p.trans_kv1 = 13.085010;           // c5
+  p.trans_kv2 = 7.724018;            // c7
+  p.trans_vw_c11 = 4.723325;         // c11
+  p.chassis_mass_kg = 17.1;          // PHYS_TOTAL_MASS_KG
+  // 车身 Iz 0.2740 + 轮 2×0.6279×d² + 腿 (1.605+1.481)×d² + 轮表观惯量 2×0.0045×(d/r)²，d=0.2311, r=0.06
+  p.j_eff = 0.639;
+  // 偏航加速力矩每轮 τ = J·α·r / (2d)，铜损 k_cu·Στ² = k_cu·J²·r²·α² / (2d²)，k_cu = 1.65 W/(N·m)^2
+  p.ka = 0.0227;
+  // 低腿档 (髋高 <= 0.23 m) 物理角加速度上限 16 rad/s^2；电控 BAL_MAX_CMD_WZ_ACC/DEC (12/10) 是为操作手感，
+  // 小陀螺曲线需电控放开到 16。高腿档调度后 w_max 降到 6 rad/s、α 仅 BAL_ACC_HIGH_LEG / d ≈ 5.2 rad/s^2
+  p.alpha_max = 16.0;
+  p.w_max = 12.0;                    // BAL_MAX_WZ_RADPS
+  p.w_min = 2.8;                     // 防人手打下限
+  p.half_track_m = 0.2311;           // PHYS_HALF_TRACK_M
+  p.wheel_safe_mps = 3.2;            // CHASSIS_SPIN_WHEEL_SAFE_MPS
+  // 差速底盘边转边平移只能做到每半周期前进距离恒定而非匀速，串腿不采用
+  p.spin_in_place = true;
+}
+
 bool parse_args(int argc, char ** argv, OptConfig & opt)
 {
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--serial-leg") apply_serial_leg_preset(opt.power);
+  }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto need_val = [&](const std::string & flag) -> std::string {
@@ -1252,6 +1487,8 @@ bool parse_args(int argc, char ** argv, OptConfig & opt)
       opt.level = std::clamp(std::stoi(need_val(a)), 1, 10);
     } else if (a == "--all-levels") {
       opt.all_levels = true;
+    } else if (a == "--serial-leg") {
+      // 已在循环前预扫描应用，其余选项可在任意位置覆盖预设
     } else if (a == "--p-limit") {
       opt.power.p_limit_w = std::stod(need_val(a));
     } else if (a == "--cap-max") {
@@ -1273,8 +1510,25 @@ bool parse_args(int argc, char ** argv, OptConfig & opt)
       opt.power.jerk_max = std::stod(need_val(a));
     } else if (a == "--max-f0") {
       opt.power.max_f0_hz = std::stod(need_val(a));
+    } else if (a == "--threads") {
+      opt.threads = std::max(1, std::stoi(need_val(a)));
     } else if (a == "--iters") {
       opt.iters = std::stoi(need_val(a));
+    } else if (a == "--popsize") {
+      opt.popsize = std::max(4, std::stoi(need_val(a)));
+    } else if (a == "--eval-seeds") {
+      opt.eval_seeds = std::max(1, std::stoi(need_val(a)));
+    } else if (a == "--seed") {
+      opt.seed = static_cast<uint32_t>(std::stoul(need_val(a)));
+    } else if (a == "--eval-curve") {
+      std::stringstream ss(need_val(a));
+      std::string tok;
+      opt.eval_curve.clear();
+      while (std::getline(ss, tok, ',')) opt.eval_curve.push_back(std::stod(tok));
+      if (opt.eval_curve.size() != 5) {
+        std::cerr << "--eval-curve 需要 5 个逗号分隔的数: w0,f0,b1,a2,b2\n";
+        std::exit(2);
+      }
     } else if (a == "--duration") {
       opt.duration_s = std::stod(need_val(a));
     } else if (a == "--no-sustainable") {
@@ -1315,13 +1569,17 @@ bool parse_args(int argc, char ** argv, OptConfig & opt)
       opt.out_csv = need_val(a);
     } else if (a == "--test") {
       opt.test_mode = true;
-      opt.iters = 35;
+      opt.iters = 10;
       opt.duration_s = 3.5;
     } else {
       std::cerr << "未知选项: " << a << "\n";
       print_usage(argv[0]);
       std::exit(2);
     }
+  }
+  if (opt.power.spin_in_place && opt.power.self_move_v > 1e-6) {
+    std::cerr << "--serial-leg 只支持原地小陀螺，不能与 --self-move-v 同用\n";
+    std::exit(2);
   }
   return true;
 }
@@ -1333,23 +1591,47 @@ struct OptSummary
   EvalResult const_eval;
 };
 
+// 满足功率/超电约束的最高匀速小陀螺（0.25 rad/s 步进向下搜索）
+SpinCurve max_sustainable_const_curve(const OptConfig & opt)
+{
+  SpinCurve c;
+  c.w0 = 2.0;
+  c.f0 = std::min(0.8, opt.power.max_f0_hz);
+  for (double w = opt.power.w_max; w >= 2.0; w -= 0.25) {
+    SpinCurve tmp;
+    tmp.w0 = w;
+    tmp.f0 = c.f0;
+    if (simulate_power(tmp, opt.duration_s, opt.power).feasible) {
+      c.w0 = w;
+      break;
+    }
+  }
+  return c;
+}
+
+// --eval-curve：不寻优，只评估给定曲线与匀速基准（换 --seed 检验最优曲线是否过拟合固定种子）
+OptSummary evaluate_fixed_curve(
+  const OptConfig & opt, const auto_aim::Solver & solver,
+  const std::vector<AdversaryVariant> & variants)
+{
+  SpinCurve curve;
+  curve.w0 = opt.eval_curve[0];
+  curve.f0 = opt.eval_curve[1];
+  curve.b[0] = opt.eval_curve[2];
+  curve.a[1] = opt.eval_curve[3];
+  curve.b[1] = opt.eval_curve[4];
+  const SpinCurve const_curve = max_sustainable_const_curve(opt);
+  const auto evals = evaluate_curves({const_curve, curve}, opt, solver, variants);
+  print_eval("Baseline-Const", const_curve, evals[0]);
+  return {curve, evals[1], evals[0]};
+}
+
 OptSummary optimize_for_config(
   const OptConfig & opt, const auto_aim::Solver & solver,
   const std::vector<AdversaryVariant> & variants, bool verbose)
 {
-  double max_const_w = 2.0;
-  for (double w = opt.power.w_max; w >= 2.0; w -= 0.25) {
-    SpinCurve tmp;
-    tmp.w0 = w;
-    tmp.f0 = std::min(0.8, opt.power.max_f0_hz);
-    if (simulate_power(tmp, opt.duration_s, opt.power).feasible) {
-      max_const_w = w;
-      break;
-    }
-  }
-  SpinCurve const_curve;
-  const_curve.w0 = max_const_w;
-  const_curve.f0 = std::min(0.8, opt.power.max_f0_hz);
+  const SpinCurve const_curve = max_sustainable_const_curve(opt);
+  const double max_const_w = const_curve.w0;
   const auto const_eval = evaluate_curve(const_curve, opt, solver, variants);
   if (verbose) print_eval("Baseline-Const", const_curve, const_eval);
 
@@ -1370,26 +1652,102 @@ OptSummary optimize_for_config(
     best_eval = const_eval;
   }
 
-  // 在归一化 [0, 1]^5 空间做自适应 (1+1)-ES，避免各维尺度失配
-  std::vector<double> u = best_curve.to_norm(opt.power);
-  double sigma_norm = 0.18;
+  // 在归一化 [0, 1]^5 空间做 CMA-ES（Hansen 标准参数），每代 popsize 条候选曲线批量并行评估
+  constexpr int n = SpinCurve::kOptDim;
+  using Vec = Eigen::Matrix<double, n, 1>;
+  using Mat = Eigen::Matrix<double, n, n>;
+  const int lambda = std::max(4, opt.popsize);
+  const int mu = lambda / 2;
+  Eigen::VectorXd w(mu);
+  for (int i = 0; i < mu; ++i) w(i) = std::log(mu + 0.5) - std::log(i + 1.0);
+  w /= w.sum();
+  const double mueff = 1.0 / w.squaredNorm();
+  const double cc = (4.0 + mueff / n) / (n + 4.0 + 2.0 * mueff / n);
+  const double cs = (mueff + 2.0) / (n + mueff + 5.0);
+  const double c1 = 2.0 / ((n + 1.3) * (n + 1.3) + mueff);
+  const double cmu =
+    std::min(1.0 - c1, 2.0 * (mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) * (n + 2.0) + mueff));
+  const double damps = 1.0 + 2.0 * std::max(0.0, std::sqrt((mueff - 1.0) / (n + 1.0)) - 1.0) + cs;
+  const double chi_n = std::sqrt(static_cast<double>(n)) * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
+  constexpr double kTolStd = 1e-3;  // 收敛判据：各维标准差均小于归一化空间 1e-3
+  constexpr int kMaxStall = 30;     // 或连续 30 代没有刷新最优
 
-  for (int it = 0; it < opt.iters; ++it) {
-    std::vector<double> cand_u = u;
-    for (int d = 0; d < SpinCurve::kOptDim; ++d) {
-      cand_u[d] = std::clamp(cand_u[d] + sigma_norm * n01(rng), 0.0, 1.0);
+  const std::vector<double> u0 = best_curve.to_norm(opt.power);
+  Vec mean = Eigen::Map<const Vec>(u0.data());
+  double sigma = 0.2;
+  Mat C = Mat::Identity();
+  Vec pc = Vec::Zero();
+  Vec ps = Vec::Zero();
+  int stall = 0;
+  int gen = 0;
+  std::string stop_reason = "达到代数上限";
+
+  for (; gen < opt.iters; ++gen) {
+    const Eigen::SelfAdjointEigenSolver<Mat> eig(C);
+    const Mat B = eig.eigenvectors();
+    const Vec D = eig.eigenvalues().cwiseMax(1e-20).cwiseSqrt();
+
+    std::vector<Vec> xs(lambda);
+    std::vector<SpinCurve> cands(lambda);
+    for (int k = 0; k < lambda; ++k) {
+      Vec z;
+      for (int d = 0; d < n; ++d) z(d) = n01(rng);
+      // 越界分量截断到边界，更新时使用截断后的实际评估点
+      xs[k] = (mean + sigma * B * D.cwiseProduct(z)).cwiseMax(0.0).cwiseMin(1.0);
+      cands[k] = SpinCurve::from_norm(std::vector<double>(xs[k].data(), xs[k].data() + n), opt.power);
     }
-    const SpinCurve cand_c = SpinCurve::from_norm(cand_u, opt.power);
-    const EvalResult cand_r = evaluate_curve(cand_c, opt, solver, variants);
+    const auto evals = evaluate_curves(cands, opt, solver, variants);
+    std::vector<int> order(lambda);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return evals[a].cost < evals[b].cost; });
 
-    if (cand_r.cost < best_eval.cost) {
-      u = cand_u;
-      best_curve = cand_c;
-      best_eval = cand_r;
-      sigma_norm = std::min(0.35, sigma_norm * 1.15);
+    if (evals[order[0]].cost < best_eval.cost) {
+      best_curve = cands[order[0]];
+      best_eval = evals[order[0]];
+      stall = 0;
     } else {
-      sigma_norm = std::max(0.015, sigma_norm * 0.96);
+      ++stall;
     }
+
+    const Vec old_mean = mean;
+    mean.setZero();
+    for (int i = 0; i < mu; ++i) mean += w(i) * xs[order[i]];
+    const Vec y_w = (mean - old_mean) / sigma;
+    const Mat C_inv_sqrt = B * D.cwiseInverse().asDiagonal() * B.transpose();
+    ps = (1.0 - cs) * ps + std::sqrt(cs * (2.0 - cs) * mueff) * C_inv_sqrt * y_w;
+    const bool hsig = ps.norm() / std::sqrt(1.0 - std::pow(1.0 - cs, 2.0 * (gen + 1))) / chi_n <
+                      1.4 + 2.0 / (n + 1.0);
+    pc = (1.0 - cc) * pc + (hsig ? std::sqrt(cc * (2.0 - cc) * mueff) : 0.0) * y_w;
+    Mat rank_mu = Mat::Zero();
+    for (int i = 0; i < mu; ++i) {
+      const Vec y = (xs[order[i]] - old_mean) / sigma;
+      rank_mu += w(i) * y * y.transpose();
+    }
+    C = (1.0 - c1 - cmu) * C + c1 * (pc * pc.transpose() + (hsig ? 0.0 : cc * (2.0 - cc)) * C) +
+        cmu * rank_mu;
+    C = 0.5 * (C + C.transpose());
+    sigma *= std::exp((cs / damps) * (ps.norm() / chi_n - 1.0));
+
+    const double max_std = sigma * std::sqrt(C.diagonal().maxCoeff());
+    if (verbose && gen % 5 == 0) {
+      std::cout << std::fixed << std::setprecision(4) << "  [CMA-ES 第 " << std::setw(3) << gen
+                << " 代] 本代最优 cost=" << evals[order[0]].cost << " 全局最优 cost=" << best_eval.cost
+                << " sigma=" << sigma << " 最大标准差=" << max_std << "\n";
+    }
+    if (max_std < kTolStd) {
+      stop_reason = "已收敛 (各维标准差 < 1e-3)";
+      ++gen;
+      break;
+    }
+    if (stall >= kMaxStall) {
+      stop_reason = "连续 30 代未刷新最优";
+      ++gen;
+      break;
+    }
+  }
+  if (verbose) {
+    std::cout << "  [CMA-ES 结束] " << gen << " 代 x " << lambda << " = " << gen * lambda
+              << " 次评估，停止原因: " << stop_reason << "\n";
   }
 
   return {best_curve, best_eval, const_eval};
@@ -1645,11 +2003,14 @@ int main(int argc, char ** argv)
   tools::logger()->set_level(spdlog::level::warn);
   OptConfig opt;
   if (!parse_args(argc, argv, opt)) return 0;
+  opt.cpus = allowed_cpus();
+  if (opt.threads <= 0) opt.threads = static_cast<int>(opt.cpus.size());
+  if (!opt.cpus.empty()) pin_current_thread(opt.cpus[0]);
   opt.yaml_def = load_yaml_defaults(opt.config_path);
   opt.operators = make_operator_population(opt.hand_pop, opt.seed + 99);
 
   if (opt.level > 0) {
-    opt.power.p_limit_w = lookup_2027_infantry_power_limit(opt.chassis_type, opt.level);
+    opt.power.p_limit_w = effective_power_limit(opt, opt.level);
   }
 
   auto_aim::Solver solver(opt.config_path);
@@ -1690,11 +2051,13 @@ int main(int argc, char ** argv)
   const AdversaryVariant manual_variant{
     "near_manual", 2.5, 0.0, 0.0, 0.85, 0.005, 0.20, 1.0f, 25.0, 0, true};
 
-  // 域随机化假想敌集合：普通 EKF 近/中距、强队 Adaptive Q 中距、人手操作手近距
+  // 域随机化假想敌集合：普通 EKF 近/中/远距、强队 Adaptive Q 中距、人手操作手近距
+  // （远距 5 m 防止曲线只针对近中距调优；延迟抖动/枪口散布按近中距趋势外推）
   std::vector<AdversaryVariant> variants = {
     {"near_prob", 2.5, opt.yaml_def.prob_near, opt.yaml_def.prob_far, 0.85, 0.005, 0.20, 1.0f, 25.0},
     {"mid_prob", 3.5, opt.yaml_def.prob_near, opt.yaml_def.prob_far, 0.85, 0.006, 0.22, 1.0f, 25.0},
     {"mid_strong", 3.5, opt.yaml_def.prob_near, opt.yaml_def.prob_far, 0.85, 0.006, 0.22, 1.0f, 25.0, 1},
+    {"far_prob", 5.0, opt.yaml_def.prob_near, opt.yaml_def.prob_far, 0.85, 0.007, 0.24, 1.0f, 25.0},
     manual_variant,
   };
   if (opt.raw_dps) {
@@ -1965,6 +2328,7 @@ int main(int argc, char ** argv)
               << "----------------------------------------+------------------------------+--------------+---------------------+-----------------------+---------------------\n";
 
     for (const auto & cs : cases) {
+      if (opt.power.spin_in_place && cs.self_v > 1e-6) continue;
       OptConfig c_opt = opt;
       c_opt.power.self_move_v = cs.self_v;
       c_opt.power.w_min = -12.566;  // 放开正反双向，改统计连续低速停留时间
@@ -2018,6 +2382,7 @@ int main(int argc, char ** argv)
     std::cout << "=== 混合假想敌 (普通 EKF + 强队 Adaptive Q) Minimax 最优小陀螺寻优 (P_limit="
               << opt.power.p_limit_w << "W) ===\n\n";
     for (const auto & m : modes) {
+      if (opt.power.spin_in_place && m.self_v > 1e-6) continue;
       OptConfig m_opt = opt;
       m_opt.power.self_move_v = m.self_v;
       m_opt.power.enemy_move_v = 0.0;
@@ -2058,6 +2423,7 @@ int main(int argc, char ** argv)
               << "W, 平移峰值 1.2 m/s @ 0.35 Hz, sustainable="
               << (opt.power.sustainable ? "true" : "false") << ") ===\n\n";
     for (const auto & sc : specs) {
+      if (opt.power.spin_in_place && sc.self_v > 1e-6) continue;
       OptConfig sc_opt = opt;
       sc_opt.power.self_move_v = sc.self_v;
       sc_opt.power.enemy_move_v = sc.enemy_v;
@@ -2094,7 +2460,7 @@ int main(int argc, char ** argv)
     for (int lv = 1; lv <= 10; ++lv) {
       OptConfig lv_opt = opt;
       lv_opt.level = lv;
-      lv_opt.power.p_limit_w = lookup_2027_infantry_power_limit(opt.chassis_type, lv);
+      lv_opt.power.p_limit_w = effective_power_limit(opt, lv);
       const auto res = optimize_for_config(lv_opt, solver, variants, false);
       std::cout << std::setw(2) << lv << " | "
                 << std::fixed << std::setprecision(0) << std::setw(5) << lv_opt.power.p_limit_w << " | "
@@ -2120,7 +2486,8 @@ int main(int argc, char ** argv)
             << ", max_f0=" << opt.power.max_f0_hz << " Hz, jerk_max=" << opt.power.jerk_max
             << " rad/s^3, sustainable=" << (opt.power.sustainable ? "true" : "false") << "\n\n";
 
-  const auto summary = optimize_for_config(opt, solver, variants, true);
+  const auto summary = opt.eval_curve.empty() ? optimize_for_config(opt, solver, variants, true)
+                                              : evaluate_fixed_curve(opt, solver, variants);
   const auto & best_curve = summary.best_curve;
   const auto & best_eval = summary.best_eval;
   const auto & const_eval = summary.const_eval;

@@ -7,14 +7,17 @@
 //   4. 扫频首尾加平滑窗，避免机械冲击。
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <opencv2/opencv.hpp>
 
@@ -62,6 +65,69 @@ void taper_window_pv(double t, double T, double & w, double & dw, double fade_s 
   }
 }
 
+// 7 级反码重复 PRBS 序列（多项式 x^7 + x^6 + 1）：
+// 127 拍 m 序列 + 127 拍取反 = 254 拍完整周期，严格零直流、云台不向限位漂移。
+struct InvertedRepeatPrbs7
+{
+  static constexpr int HALF_PERIOD = 127;
+  static constexpr int PERIOD = 254;
+  std::array<double, PERIOD> chips{};
+
+  InvertedRepeatPrbs7()
+  {
+    uint8_t lfsr = 0x7F;
+    for (int i = 0; i < HALF_PERIOD; ++i) {
+      const uint8_t bit = ((lfsr >> 6) ^ (lfsr >> 5)) & 1U;
+      chips[i] = (lfsr & 1U) ? 1.0 : -1.0;
+      chips[i + HALF_PERIOD] = -chips[i];
+      lfsr = static_cast<uint8_t>(((lfsr << 1) | bit) & 0x7FU);
+      if (lfsr == 0) lfsr = 0x7F;
+    }
+  }
+
+  // 在给定局部时间 u (s) 计算平滑整形 PRBS 及其解析一/二阶导数：
+  // - 每拍 chip_s 秒（默认 40 ms），跳变沿做 edge_s（15 ms）余弦平滑过渡避免位置环阶跃冲击；
+  // - 首尾各 ramp_chips 拍线性斜坡缓启停。
+  void eval(
+    double u, int total_chips, double chip_s, double edge_s, int ramp_chips, double & p,
+    double & v, double & a) const
+  {
+    if (u < 0.0 || total_chips <= 0) {
+      p = v = a = 0.0;
+      return;
+    }
+    const int idx = std::min(total_chips - 1, static_cast<int>(u / chip_s));
+    const double local_t = u - idx * chip_s;
+    const double cur = chips[idx % PERIOD];
+    const double prev = (idx == 0) ? 0.0 : chips[(idx - 1) % PERIOD];
+
+    // 首尾线性缓启停包络
+    double env = 1.0;
+    if (ramp_chips > 0) {
+      if (idx < ramp_chips) {
+        env = static_cast<double>(idx + 1) / static_cast<double>(ramp_chips);
+      } else if (idx >= total_chips - ramp_chips) {
+        env = static_cast<double>(total_chips - idx) / static_cast<double>(ramp_chips);
+      }
+    }
+
+    if (edge_s > 1e-4 && local_t < edge_s && cur != prev) {
+      const double phase = M_PI * local_t / edge_s;
+      const double s = 0.5 * (1.0 - std::cos(phase));
+      const double ds = 0.5 * (M_PI / edge_s) * std::sin(phase);
+      const double d2s = 0.5 * (M_PI / edge_s) * (M_PI / edge_s) * std::cos(phase);
+      const double diff = cur - prev;
+      p = env * (prev + diff * s);
+      v = env * (diff * ds);
+      a = env * (diff * d2s);
+    } else {
+      p = env * cur;
+      v = 0.0;
+      a = 0.0;
+    }
+  }
+};
+
 }  // namespace
 
 int main(int argc, char * argv[])
@@ -69,16 +135,22 @@ int main(int argc, char * argv[])
   const std::string keys =
     "{help h usage ?   |                        | 输出命令行参数说明}"
     "{bus b            | gimbal                 | 通信通道：gimbal (串口) 或 cboard (CAN)}"
+    "{mode m           | full                   | 激励模式：full (阶跃+扫频+PRBS)、prbs (仅零直流PRBS)、chirp (旧版阶跃+扫频)}"
+    "{axis             | both                   | 激励轴：both / yaw / pitch}"
     "{yaw-min          | -30.0                  | Yaw 机械/安全下限 (deg，360°云台可设 -180)}"
     "{yaw-max          | 30.0                   | Yaw 机械/安全上限 (deg，360°云台可设 180)}"
     "{pitch-min        | -15.0                  | Pitch 机械/安全下限 (deg，必填安全值)}"
     "{pitch-max        | 15.0                   | Pitch 机械/安全上限 (deg，必填安全值)}"
     "{margin           | 2.0                    | 距上下限额外保留的安全余量 (deg)}"
-    "{yaw-amp          | 12.0                   | 期望 Yaw 激励幅值 (deg，自动按限位裁剪)}"
-    "{pitch-amp        | 6.0                    | 期望 Pitch 激励幅值 (deg，自动按限位裁剪)}"
+    "{yaw-amp          | 12.0                   | 期望 Yaw 阶跃/扫频幅值 (deg，自动按限位裁剪)}"
+    "{pitch-amp        | 6.0                    | 期望 Pitch 阶跃/扫频幅值 (deg，自动按限位裁剪)}"
+    "{prbs-yaw-amp     | 4.0                    | Yaw PRBS 激励幅值 (deg，零直流微幅宽带激励)}"
+    "{prbs-pitch-amp   | 2.5                    | Pitch PRBS 激励幅值 (deg，零直流微幅宽带激励)}"
+    "{prbs-periods     | 2                      | 每轴 PRBS 完整周期数 (1 周期=254拍=10.16s，推荐 2)}"
+    "{prbs-chip-ms     | 40.0                   | PRBS 单拍时长 (ms，默认 40ms 覆盖 0.4~8Hz)}"
     "{rate r           | 100.0                  | 采样与控制频率 (Hz)}"
     "{f-max            | 8.0                    | Yaw 扫频最高频率 (Hz)}"
-    "{with-ff          | true                   | 扫频时同步下发解析速度/加速度前馈给电控}"
+    "{with-ff          | true                   | 激励时同步下发解析速度/加速度前馈给电控}"
     "{skip-mode-wait   | false                  | 跳过等待遥控器切入 AUTO_AIM（仅台架测试用）}"
     "{out o            | gimbal_sysid_real.csv  | 输出 CSV 路径}"
     "{@config-path     | configs/standard3.yaml | yaml 配置文件路径}";
@@ -91,6 +163,8 @@ int main(int argc, char * argv[])
 
   const auto config_path = cli.get<std::string>(0);
   const auto bus = cli.get<std::string>("bus");
+  const auto mode = cli.get<std::string>("mode");
+  const auto axis = cli.get<std::string>("axis");
   const auto out_path = cli.get<std::string>("out");
   const double margin_deg = std::max(0.5, cli.get<double>("margin"));
   const double yaw_min_deg = cli.get<double>("yaw-min");
@@ -99,11 +173,21 @@ int main(int argc, char * argv[])
   const double pitch_max_deg = cli.get<double>("pitch-max");
   const double rate_hz = std::clamp(cli.get<double>("rate"), 20.0, 500.0);
   const double f_max = std::clamp(cli.get<double>("f-max"), 2.0, 15.0);
+  const int prbs_periods = std::clamp(cli.get<int>("prbs-periods"), 1, 4);
+  const double prbs_chip_s = std::clamp(cli.get<double>("prbs-chip-ms"), 20.0, 100.0) * 1e-3;
   const bool with_ff = cli.get<bool>("with-ff");
   const bool skip_mode_wait = cli.get<bool>("skip-mode-wait");
 
   if (bus != "gimbal" && bus != "cboard") {
     tools::logger()->error("[RealSysID] 不支持的 --bus={}，仅支持 gimbal 或 cboard", bus);
+    return 1;
+  }
+  if (mode != "full" && mode != "prbs" && mode != "chirp") {
+    tools::logger()->error("[RealSysID] 不支持的 --mode={}，仅支持 full / prbs / chirp", mode);
+    return 1;
+  }
+  if (axis != "both" && axis != "yaw" && axis != "pitch") {
+    tools::logger()->error("[RealSysID] 不支持的 --axis={}，仅支持 both / yaw / pitch", axis);
     return 1;
   }
 
@@ -131,6 +215,11 @@ int main(int argc, char * argv[])
     std::abs(cli.get<double>("yaw-amp")) * DEG2RAD, 0.45 * (safe_yaw_max - safe_yaw_min));
   const double pitch_amp = std::min(
     std::abs(cli.get<double>("pitch-amp")) * DEG2RAD, 0.45 * (safe_pitch_max - safe_pitch_min));
+  const double prbs_yaw_amp = std::min(
+    std::abs(cli.get<double>("prbs-yaw-amp")) * DEG2RAD, 0.35 * (safe_yaw_max - safe_yaw_min));
+  const double prbs_pitch_amp = std::min(
+    std::abs(cli.get<double>("prbs-pitch-amp")) * DEG2RAD,
+    0.35 * (safe_pitch_max - safe_pitch_min));
 
   std::ofstream csv(out_path, std::ios::out | std::ios::trunc);
   if (!csv.is_open()) {
@@ -139,7 +228,7 @@ int main(int argc, char * argv[])
   }
   csv << "t_sim_s,t_wall_s,phase,cmd_yaw_rad,muzzle_yaw_rad,cmd_pitch_rad,muzzle_pitch_rad,"
          "cmd_yaw_vel,cmd_yaw_acc,cmd_pitch_vel,cmd_pitch_acc,"
-         "yaw_vel_meas,pitch_vel_meas,bullet_speed\n";
+         "yaw_vel_meas,pitch_vel_meas,bullet_speed,yaw_clamped,pitch_clamped\n";
 
   tools::Exiter exiter;
   std::unique_ptr<io::Gimbal> gimbal;
@@ -200,18 +289,71 @@ int main(int argc, char * argv[])
   const double yaw0 = yaw_unlimited ? cur_yaw : 0.5 * (safe_yaw_min + safe_yaw_max);
   const double pitch0 = 0.5 * (safe_pitch_min + safe_pitch_max);
 
+  // 构建分段激励时间表（支持 full / prbs / chirp 与 both / yaw / pitch）
+  struct PhaseSeg
+  {
+    const char * name;
+    double t_start;
+    double duration;
+  };
+  const InvertedRepeatPrbs7 prbs;
+  const int prbs_total_chips = prbs_periods * InvertedRepeatPrbs7::PERIOD;
+  const double prbs_dur_s = prbs_total_chips * prbs_chip_s;
+  const double prbs_edge_s = std::min(0.015, 0.375 * prbs_chip_s);
+  constexpr int PRBS_RAMP_CHIPS = 10;
+
+  std::vector<PhaseSeg> schedule;
+  double cursor = 0.0;
+  auto add_seg = [&](const char * name, double dur) {
+    schedule.push_back({name, cursor, dur});
+    cursor += dur;
+  };
+
+  const bool do_yaw = (axis == "both" || axis == "yaw");
+  const bool do_pitch = (axis == "both" || axis == "pitch");
+  const bool do_chirp = (mode == "full" || mode == "chirp");
+  const bool do_prbs = (mode == "full" || mode == "prbs");
+
+  add_seg("hold", 1.0);
+  if (do_yaw) {
+    if (do_chirp) {
+      add_seg("yaw_step_pos", 1.0);
+      add_seg("yaw_step_neg", 1.0);
+      add_seg("yaw_step_zero", 1.0);
+      add_seg("yaw_chirp", 8.0);
+    }
+    if (do_prbs) {
+      add_seg("yaw_prbs", prbs_dur_s);
+      add_seg("yaw_prbs_zero", 0.5);
+    }
+  }
+  if (do_pitch) {
+    if (do_chirp) {
+      add_seg("pitch_step_up", 1.0);
+      add_seg("pitch_step_down", 1.0);
+      add_seg("pitch_step_zero", 1.0);
+      add_seg("pitch_chirp", 6.0);
+    }
+    if (do_prbs) {
+      add_seg("pitch_prbs", prbs_dur_s);
+      add_seg("pitch_prbs_zero", 0.5);
+    }
+  }
+  add_seg("return_zero", 1.0);
+  const double total_duration = cursor;
+
   tools::logger()->info(
-    "[RealSysID] 参数确认 | bus={} | rate={:.0f}Hz | "
-    "yaw限位=[{:.1f}°, {:.1f}°] 中心={:.1f}° 幅值={:.1f}° | "
-    "pitch限位=[{:.1f}°, {:.1f}°] 中心={:.1f}° 幅值={:.1f}° | 输出={}",
-    bus, rate_hz, yaw_min_deg, yaw_max_deg, yaw0 * RAD2DEG, yaw_amp * RAD2DEG,
-    pitch_min_deg, pitch_max_deg, pitch0 * RAD2DEG, pitch_amp * RAD2DEG, out_path);
+    "[RealSysID] 参数确认 | bus={} | mode={} | axis={} | rate={:.0f}Hz | 总时长={:.1f}s | "
+    "yaw限位=[{:.1f}°, {:.1f}°] 中心={:.1f}° 扫频幅值={:.1f}° PRBS幅值={:.1f}° | "
+    "pitch限位=[{:.1f}°, {:.1f}°] 中心={:.1f}° 扫频幅值={:.1f}° PRBS幅值={:.1f}° | 输出={}",
+    bus, mode, axis, rate_hz, total_duration, yaw_min_deg, yaw_max_deg, yaw0 * RAD2DEG,
+    yaw_amp * RAD2DEG, prbs_yaw_amp * RAD2DEG, pitch_min_deg, pitch_max_deg, pitch0 * RAD2DEG,
+    pitch_amp * RAD2DEG, prbs_pitch_amp * RAD2DEG, out_path);
 
   const auto dt_us = std::chrono::microseconds(static_cast<int64_t>(1e6 / rate_hz));
   const auto wall_t0 = std::chrono::steady_clock::now();
   auto next_tick = wall_t0;
 
-  constexpr double TOTAL_DURATION = 22.0;  // s
   int frames = 0;
 
   while (!exiter.exit()) {
@@ -222,7 +364,7 @@ int main(int argc, char * argv[])
 
     const auto now = std::chrono::steady_clock::now();
     const double t = tools::delta_time(now, wall_t0);
-    if (t > TOTAL_DURATION) break;
+    if (t > total_duration) break;
 
     read_state(cur_yaw, cur_pitch, cur_yv, cur_pv, cur_bs);
     const double rel_yaw = tools::limit_rad(cur_yaw - yaw0);
@@ -230,62 +372,75 @@ int main(int argc, char * argv[])
 
     double dyaw = 0.0, dyaw_vel = 0.0, dyaw_acc = 0.0;
     double dpitch = 0.0, dpitch_vel = 0.0, dpitch_acc = 0.0;
-    const char * phase = "hold";
+    const char * phase = "return_zero";
+    double u = 0.0;
+    double seg_dur = 1.0;
 
-    if (t < 1.0) {
-      phase = "hold";
-    } else if (t < 2.0) {
-      phase = "yaw_step_pos";
+    for (const auto & seg : schedule) {
+      if (t >= seg.t_start && t < seg.t_start + seg.duration) {
+        phase = seg.name;
+        u = t - seg.t_start;
+        seg_dur = seg.duration;
+        break;
+      }
+    }
+
+    const std::string phase_str(phase);
+    if (phase_str == "yaw_step_pos") {
       dyaw = yaw_amp;
-    } else if (t < 3.0) {
-      phase = "yaw_step_neg";
+    } else if (phase_str == "yaw_step_neg") {
       dyaw = -yaw_amp;
-    } else if (t < 4.0) {
-      phase = "yaw_step_zero";
-      dyaw = 0.0;
-    } else if (t < 12.0) {
-      phase = "yaw_chirp";
-      const double u = t - 4.0;
+    } else if (phase_str == "yaw_chirp") {
       double cp, cv, ca, w, dw;
-      log_chirp_pva(u, 8.0, 0.5, f_max, cp, cv, ca);
-      taper_window_pv(u, 8.0, w, dw);
+      log_chirp_pva(u, seg_dur, 0.5, f_max, cp, cv, ca);
+      taper_window_pv(u, seg_dur, w, dw);
       dyaw = yaw_amp * w * cp;
       if (with_ff) {
         dyaw_vel = yaw_amp * (dw * cp + w * cv);
         dyaw_acc = yaw_amp * (2.0 * dw * cv + w * ca);
       }
-    } else if (t < 13.0) {
-      phase = "pitch_step_up";
+    } else if (phase_str == "yaw_prbs") {
+      double pp, pv, pa;
+      prbs.eval(u, prbs_total_chips, prbs_chip_s, prbs_edge_s, PRBS_RAMP_CHIPS, pp, pv, pa);
+      dyaw = prbs_yaw_amp * pp;
+      if (with_ff) {
+        dyaw_vel = prbs_yaw_amp * pv;
+        dyaw_acc = prbs_yaw_amp * pa;
+      }
+    } else if (phase_str == "pitch_step_up") {
       dpitch = -pitch_amp;
-    } else if (t < 14.0) {
-      phase = "pitch_step_down";
+    } else if (phase_str == "pitch_step_down") {
       dpitch = pitch_amp;
-    } else if (t < 15.0) {
-      phase = "pitch_step_zero";
-      dpitch = 0.0;
-    } else if (t < 21.0) {
-      phase = "pitch_chirp";
-      const double u = t - 15.0;
+    } else if (phase_str == "pitch_chirp") {
       const double fp_max = std::min(f_max, 6.0);
       double cp, cv, ca, w, dw;
-      log_chirp_pva(u, 6.0, 0.5, fp_max, cp, cv, ca);
-      taper_window_pv(u, 6.0, w, dw);
+      log_chirp_pva(u, seg_dur, 0.5, fp_max, cp, cv, ca);
+      taper_window_pv(u, seg_dur, w, dw);
       dpitch = pitch_amp * w * cp;
       if (with_ff) {
         dpitch_vel = pitch_amp * (dw * cp + w * cv);
         dpitch_acc = pitch_amp * (2.0 * dw * cv + w * ca);
       }
-    } else {
-      phase = "return_zero";
+    } else if (phase_str == "pitch_prbs") {
+      double pp, pv, pa;
+      prbs.eval(u, prbs_total_chips, prbs_chip_s, prbs_edge_s, PRBS_RAMP_CHIPS, pp, pv, pa);
+      dpitch = prbs_pitch_amp * pp;
+      if (with_ff) {
+        dpitch_vel = prbs_pitch_amp * pv;
+        dpitch_acc = prbs_pitch_amp * pa;
+      }
     }
 
-    // 硬限位保护（双重保险）：若触及限位则前馈归零
+    // 硬限位保护（双重保险）：若触及限位则前馈归零并记录饱和标志
+    int yaw_clamped = 0;
+    int pitch_clamped = 0;
     double target_yaw = tools::limit_rad(yaw0 + dyaw);
     if (!yaw_unlimited) {
       const double clamped_y = std::clamp(target_yaw, safe_yaw_min, safe_yaw_max);
       if (clamped_y != target_yaw) {
         dyaw_vel = 0.0;
         dyaw_acc = 0.0;
+        yaw_clamped = 1;
       }
       target_yaw = clamped_y;
       dyaw = tools::limit_rad(target_yaw - yaw0);
@@ -295,6 +450,7 @@ int main(int argc, char * argv[])
     if (target_pitch != raw_pitch) {
       dpitch_vel = 0.0;
       dpitch_acc = 0.0;
+      pitch_clamped = 1;
     }
     dpitch = target_pitch - pitch0;
 
@@ -303,7 +459,7 @@ int main(int argc, char * argv[])
     csv << std::fixed << std::setprecision(6) << t << ',' << t << ',' << phase << ',' << dyaw
         << ',' << rel_yaw << ',' << dpitch << ',' << rel_pitch << ',' << dyaw_vel << ','
         << dyaw_acc << ',' << dpitch_vel << ',' << dpitch_acc << ',' << cur_yv << ',' << cur_pv
-        << ',' << cur_bs << '\n';
+        << ',' << cur_bs << ',' << yaw_clamped << ',' << pitch_clamped << '\n';
     frames++;
 
     next_tick += dt_us;

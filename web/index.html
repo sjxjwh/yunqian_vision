@@ -537,6 +537,42 @@ if (btnResetMetrics) {
 }
 
 // ---- WebSocket ----
+let decodingBitmap = false;
+let pendingFrame = null;
+function decodeNextFrame() {
+  if (decodingBitmap || !pendingFrame) return;
+  const { imgId, blob } = pendingFrame;
+  pendingFrame = null;
+  decodingBitmap = true;
+  if (typeof createImageBitmap === 'function') {
+    createImageBitmap(blob).then(bmp => {
+      if (frameImage && typeof frameImage.close === 'function') frameImage.close();
+      frameImage = bmp;
+      videoState = (imgId && stateByImgId.get(imgId)) || state;
+    }).catch(() => {}).finally(() => {
+      decodingBitmap = false;
+      if (pendingFrame) decodeNextFrame();
+    });
+  } else {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      if (frameImage && frameImage._url) URL.revokeObjectURL(frameImage._url);
+      img._url = url;
+      frameImage = img;
+      videoState = (imgId && stateByImgId.get(imgId)) || state;
+      decodingBitmap = false;
+      if (pendingFrame) decodeNextFrame();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      decodingBitmap = false;
+      if (pendingFrame) decodeNextFrame();
+    };
+    img.src = url;
+  }
+}
+
 const ws = new WebSocket(`ws://${location.host}/ws`);
 ws.binaryType = 'arraybuffer';
 ws.onopen = () => { connDot.className = 'dot ok'; };
@@ -557,15 +593,8 @@ ws.onmessage = ev => {
     const view = new DataView(ev.data);
     const imgId = view.byteLength > 4 ? view.getUint32(0, true) : 0;
     const jpegBytes = view.byteLength > 4 ? ev.data.slice(4) : ev.data;
-    const url = URL.createObjectURL(new Blob([jpegBytes], { type: 'image/jpeg' }));
-    const img = new Image();
-    img.onload = () => {
-      if (frameImage && frameImage._url) URL.revokeObjectURL(frameImage._url);
-      img._url = url;
-      frameImage = img;
-      videoState = (imgId && stateByImgId.get(imgId)) || state;
-    };
-    img.src = url;
+    pendingFrame = { imgId, blob: new Blob([jpegBytes], { type: 'image/jpeg' }) };
+    decodeNextFrame();
   }
 };
 ws.onclose = () => {

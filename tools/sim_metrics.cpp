@@ -150,7 +150,7 @@ SimMetricsSnapshot SimMetrics::update(
   double t_sec, const Eigen::Vector3d & muzzle_ypr, bool control, double plan_yaw,
   double plan_pitch, bool fire_cmd, double bullet_speed,
   const std::vector<SimArmorPlate> & armors, const Eigen::Vector3d & muzzle_origin,
-  const Eigen::Vector3d & self_vel, uint64_t * out_fired_shot_id)
+  const Eigen::Vector3d & self_vel, uint64_t * out_fired_shot_id, int force_shots)
 {
   if (out_fired_shot_id) *out_fired_shot_id = 0;
   // 仿真重启或时间回退时清空飞行中弹丸
@@ -303,28 +303,38 @@ SimMetricsSnapshot SimMetrics::update(
   bullets_ = std::move(remaining);
 
   // 3. 按当前真实炮口朝向与位置发射新虚拟弹丸
-  if (control && fire_cmd && (t_sec - last_shot_t_ >= fire_interval_ - 1e-6)) {
+  int shots_to_spawn = 0;
+  if (force_shots >= 0) {
+    shots_to_spawn = force_shots;
+  } else if (control && fire_cmd && (t_sec - last_shot_t_ >= fire_interval_ - 1e-6)) {
+    shots_to_spawn = 1;
+  }
+  if (shots_to_spawn > 0) {
     const double v = (bullet_speed > 5.0 && bullet_speed < 40.0) ? bullet_speed : 23.0;
     const double cy = std::cos(muzzle_ypr[0]);
     const double sy = std::sin(muzzle_ypr[0]);
     const double cp = std::cos(muzzle_ypr[1]);
     const double sp = std::sin(muzzle_ypr[1]);
-
-    Bullet b;
-    b.id = next_shot_id_++;
-    b.t0 = t_sec;
-    b.last_t = t_sec;
-    b.p0 = muzzle_origin;
     // 视觉世界系 pitch 抬头为负，R_muzzle2world * (1, 0, 0)^T = (cy*cp, sy*cp, -sp)；叠加自身底盘速度 self_vel
-    b.v0 = self_vel + v * Eigen::Vector3d(cy * cp, sy * cp, -sp);
-    b.vel = b.v0;
-    b.prev_pos = b.p0;
-    b.max_dist = (target_max_dist > 0.2) ? (target_max_dist + 0.8) : 12.0;
+    const Eigen::Vector3d v0 = self_vel + v * Eigen::Vector3d(cy * cp, sy * cp, -sp);
+    const double max_dist = (target_max_dist > 0.2) ? (target_max_dist + 0.8) : 12.0;
 
-    bullets_.push_back(b);
-    shots_++;
+    for (int i = 0; i < shots_to_spawn; ++i) {
+      Bullet b;
+      b.id = next_shot_id_++;
+      b.t0 = t_sec;
+      b.last_t = t_sec;
+      b.p0 = muzzle_origin;
+      b.v0 = v0;
+      b.vel = v0;
+      b.prev_pos = b.p0;
+      b.max_dist = max_dist;
+
+      bullets_.push_back(b);
+      shots_++;
+      if (out_fired_shot_id) *out_fired_shot_id = b.id;
+    }
     last_shot_t_ = t_sec;
-    if (out_fired_shot_id) *out_fired_shot_id = b.id;
   }
 
   SimMetricsSnapshot snap;

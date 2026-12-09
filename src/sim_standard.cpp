@@ -154,6 +154,55 @@ int main(int argc, char * argv[])
   tools::WebViewer viewer;
   tools::SimMetrics metrics(fire_hz, air_k);
   tools::SimMetrics gt_metrics(fire_hz, air_k);
+  struct SimFireTracker
+  {
+    bool initialized = false;
+    uint32_t last_launch = 0;
+    uint32_t base_launch = 0;
+    uint32_t base_accurate = 0;
+    uint32_t base_resolved = 0;
+
+    void reset_to(const io::talos::SimRuntimeState & rt)
+    {
+      initialized = true;
+      last_launch = rt.launch_count;
+      base_launch = rt.launch_count;
+      base_accurate = rt.accurate_count;
+      base_resolved = rt.resolved_count;
+    }
+
+    int step(const io::talos::SimRuntimeState & rt)
+    {
+      if (
+        !initialized || rt.launch_count < last_launch || rt.accurate_count < base_accurate ||
+        rt.resolved_count < base_resolved) {
+        reset_to(rt);
+        return 0;
+      }
+      const uint32_t delta = rt.launch_count - last_launch;
+      last_launch = rt.launch_count;
+      return static_cast<int>(std::min<uint32_t>(delta, 4U));
+    }
+
+    uint32_t shots_since_reset(const io::talos::SimRuntimeState & rt) const
+    {
+      return (initialized && rt.launch_count >= base_launch) ? (rt.launch_count - base_launch) : 0;
+    }
+
+    uint32_t resolved_since_reset(const io::talos::SimRuntimeState & rt) const
+    {
+      return (initialized && rt.resolved_count >= base_resolved)
+               ? (rt.resolved_count - base_resolved)
+               : 0;
+    }
+
+    uint32_t hits_since_reset(const io::talos::SimRuntimeState & rt) const
+    {
+      if (!initialized || rt.accurate_count < base_accurate) return 0;
+      return std::min(rt.accurate_count - base_accurate, resolved_since_reset(rt));
+    }
+  };
+  SimFireTracker sim_fire_tracker;
   std::atomic<bool> reset_metrics_req{false};
   const uint8_t enemy_team =
     (sim_yaml["enemy_color"] && sim_yaml["enemy_color"].as<std::string>() == "red") ? 0 : 1;
@@ -561,15 +610,11 @@ int main(int argc, char * argv[])
             (raw_est_ts_ns > last_est_sim_ts_ns) ? raw_est_ts_ns : (last_est_sim_ts_ns + 1000000ULL);
           last_est_sim_ts_ns = est_sim_ts_ns;
 
-          const bool sim_following = camera.client().peek_sim_following();
-          // 仿真开启自瞄跟随时（sim_following=true），直接使用仿真器真实炮口 muzzle_ypr 做开火判据与曲线展示，
-          // 消除 SimGimbalModel 虚拟姿态与仿真真实炮口之间的相位/开火 gap；未开启跟随时回退 500 Hz 虚拟模型预览。
-          Eigen::Vector2d fire_yp(muzzle_ypr[0], muzzle_ypr[1]);
-          if (!sim_following) {
-            if (auto myp = gimbal.model_yp(); myp.has_value()) {
-              fire_yp = *myp;
-            }
-          }
+          io::talos::SimRuntimeState sim_rt{};
+          const bool has_sim_rt = camera.client().peek_runtime_state(sim_rt);
+          const bool sim_following = sim_rt.following;
+          // 始终使用仿真器真实炮口 muzzle_ypr 做开火判据与可视化，避免未开自瞄时虚拟模型假发弹。
+          const Eigen::Vector2d fire_yp(muzzle_ypr[0], muzzle_ypr[1]);
           auto_aim::SelfMotion self_motion;
           self_motion.vel = self_vel;
           self_motion.roll = gimbal_ypr[2];
@@ -648,40 +693,39 @@ int main(int argc, char * argv[])
             gimbal_log.write(sample);
           }
 
-          if (corrector && command.shoot) {
-            const auto sim_now = sim_tp(est_sim_ts_ns);
-            if (sim_now < last_corr_shot || (sim_now - last_corr_shot >= fire_period)) {
-              const auto t_fire = sim_now + std::chrono::microseconds(
-                                              static_cast<int64_t>(corrector->fire_delay() * 1e6));
-              const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-              std::lock_guard<std::mutex> lk(pending_shots_mtx);
-              pending_shots.push_back({t_fire, stop_r});
-              last_corr_shot = sim_now;
-            }
-          }
-
           const double t_sec = static_cast<double>(est_sim_ts_ns) * 1e-9;
-          if (reset_metrics_req.exchange(false, std::memory_order_acq_rel)) {
+          const bool do_reset = reset_metrics_req.exchange(false, std::memory_order_acq_rel);
+          if (do_reset) {
             metrics.reset();
             gt_metrics.reset();
             pending_dumps.clear();
             recon_sid_to_dump.clear();
             gt_sid_to_dump.clear();
+            if (has_sim_rt) sim_fire_tracker.reset_to(sim_rt);
           }
-          Eigen::Vector3d eval_ypr = muzzle_ypr;
-          if (!sim_following) {
-            if (auto myp = gimbal.model_yp(); myp.has_value()) {
-              eval_ypr[0] = (*myp)[0];
-              eval_ypr[1] = (*myp)[1];
-              eval_ypr[2] = 0.0;
-            }
+          const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
+
+          if (corrector && sim_new_shots > 0) {
+            const auto sim_now = sim_tp(est_sim_ts_ns);
+            const auto t_fire = sim_now + std::chrono::microseconds(
+                                            static_cast<int64_t>(corrector->fire_delay() * 1e6));
+            const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
+            std::lock_guard<std::mutex> lk(pending_shots_mtx);
+            pending_shots.push_back({t_fire, stop_r});
+            last_corr_shot = sim_now;
           }
-          const double recon_ref_yaw = sim_following ? plan.ref_yaw : plan.target_yaw;
-          const double recon_ref_pitch = sim_following ? plan.ref_pitch : plan.target_pitch;
+
+          // 视觉重建与仿真实际均严格按仿真器真实发弹事件同步：
+          // 未开自瞄且未手动开火时不发弹；手动开火或自瞄开火时均沿真实炮口 muzzle_ypr 发射并计入命中率。
+          const bool active_control = command.control && sim_following;
+          const bool active_fire = (sim_following && command.shoot) || sim_rt.manual_shoot;
+          const double recon_ref_yaw = plan.ref_yaw;
+          const double recon_ref_pitch = plan.ref_pitch;
           uint64_t recon_fired_sid = 0;
           auto msnap = metrics.update(
-            t_sec, eval_ypr, command.control, recon_ref_yaw, recon_ref_pitch, command.shoot,
-            bullet_speed, sim_plates, muzzle_origin, self_vel, &recon_fired_sid);
+            t_sec, muzzle_ypr, active_control, recon_ref_yaw, recon_ref_pitch, active_fire,
+            bullet_speed, sim_plates, muzzle_origin, self_vel, &recon_fired_sid,
+            has_sim_rt ? sim_new_shots : -1);
 
           std::vector<io::talos::GroundTruthRobot> gt_robots;
           Eigen::Vector3d live_odom = camera.gimbal_in_world();
@@ -692,9 +736,9 @@ int main(int argc, char * argv[])
           if (has_gt) {
             auto gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
             gsnap = gt_metrics.update(
-              t_sec, muzzle_ypr, command.control && sim_following, plan.ref_yaw, plan.ref_pitch,
-              command.shoot && sim_following, bullet_speed, gt_plates, muzzle_origin, self_vel,
-              &gt_fired_sid);
+              t_sec, muzzle_ypr, active_control, plan.ref_yaw, plan.ref_pitch, active_fire,
+              bullet_speed, gt_plates, muzzle_origin, self_vel, &gt_fired_sid,
+              has_sim_rt ? sim_new_shots : -1);
           }
 
           if (shot_dump_csv.is_open()) {
@@ -741,14 +785,14 @@ int main(int argc, char * argv[])
 
           view.stamp_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
-          view.muzzle_yaw = eval_ypr[0];
-          view.muzzle_pitch = eval_ypr[1];
+          view.muzzle_yaw = muzzle_ypr[0];
+          view.muzzle_pitch = muzzle_ypr[1];
           view.command_yaw = command.yaw;
           view.command_pitch = command.pitch;
           view.ref_yaw = recon_ref_yaw;
           view.ref_pitch = recon_ref_pitch;
-          view.control = command.control;
-          view.shoot = command.shoot;
+          view.control = active_control;
+          view.shoot = active_fire;
           view.aim_valid = plan.control;
           if (plan.control) {
             view.aim_x = planner->debug_xyza[0];
@@ -761,8 +805,17 @@ int main(int argc, char * argv[])
           view.hit_rate = msnap.hit_rate;
           view.fire_duty = msnap.fire_duty;
           view.yaw_err_rms = msnap.yaw_err_rms;
-          view.has_sim_metrics = has_gt;
-          if (has_gt) {
+          view.has_sim_metrics = has_sim_rt || has_gt;
+          if (has_sim_rt) {
+            const uint32_t sim_shots = sim_fire_tracker.shots_since_reset(sim_rt);
+            const uint32_t sim_resolved = sim_fire_tracker.resolved_since_reset(sim_rt);
+            const uint32_t sim_hits = sim_fire_tracker.hits_since_reset(sim_rt);
+            view.sim_shots = sim_shots;
+            view.sim_hits = sim_hits;
+            view.sim_resolved_shots = sim_resolved;
+            view.sim_hit_rate =
+              (sim_resolved > 0) ? (static_cast<double>(sim_hits) / sim_resolved) : 0.0;
+          } else if (has_gt) {
             view.sim_shots = gsnap.shots;
             view.sim_hits = gsnap.hits;
             view.sim_resolved_shots = gsnap.resolved;
@@ -793,7 +846,7 @@ int main(int argc, char * argv[])
               opt_target.has_value() ? opt_target->ekf_x()[7] : 0.0,
               opt_target.has_value() ? opt_target->ekf_x()[8] : 0.0,
               opt_target.has_value() ? opt_target->last_id : -1, msnap.hit_rate * 100.0, msnap.hits,
-              msnap.resolved, gsnap.hit_rate * 100.0, gsnap.hits, gsnap.resolved,
+              msnap.resolved, view.sim_hit_rate * 100.0, view.sim_hits, view.sim_resolved_shots,
               msnap.fire_duty * 100.0, msnap.yaw_err_rms * 180 / M_PI, last_gt_dxy.x(),
               last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
             last_plan_report = now;
@@ -1059,44 +1112,50 @@ int main(int argc, char * argv[])
       gimbal_log.write(sample);
     }
 
-    if (corrector && command.shoot) {
-      if (img_sim_tp < last_corr_shot || (img_sim_tp - last_corr_shot >= fire_period)) {
-        const auto t_fire = img_sim_tp + std::chrono::microseconds(
-                                           static_cast<int64_t>(corrector->fire_delay() * 1e6));
-        const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-        corrector->add_shot(t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, stop_r);
-        last_corr_shot = img_sim_tp;
-      }
-    }
-
     const double t_sec = static_cast<double>(camera.timestamp_ns()) * 1e-9;
-    if (reset_metrics_req.exchange(false, std::memory_order_acq_rel)) {
+    io::talos::SimRuntimeState sim_rt{};
+    const bool has_sim_rt = camera.client().peek_runtime_state(sim_rt);
+    const bool sim_following = sim_rt.following;
+    const bool do_reset = reset_metrics_req.exchange(false, std::memory_order_acq_rel);
+    if (do_reset) {
       metrics.reset();
       gt_metrics.reset();
+      if (has_sim_rt) sim_fire_tracker.reset_to(sim_rt);
     }
+    const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
+
+    if (corrector && sim_new_shots > 0) {
+      const auto t_fire = img_sim_tp + std::chrono::microseconds(
+                                         static_cast<int64_t>(corrector->fire_delay() * 1e6));
+      const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
+      corrector->add_shot(t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, stop_r);
+      last_corr_shot = img_sim_tp;
+    }
+
+    const bool active_control = command.control && sim_following;
+    const bool active_fire = (sim_following && command.shoot) || sim_rt.manual_shoot;
     auto msnap = metrics.update(
-      t_sec, muzzle_ypr, command.control, command.yaw, command.pitch, command.shoot, bullet_speed,
-      sim_plates, muzzle_origin, self_vel);
+      t_sec, muzzle_ypr, active_control, command.yaw, command.pitch, active_fire, bullet_speed,
+      sim_plates, muzzle_origin, self_vel, nullptr, has_sim_rt ? sim_new_shots : -1);
 
     std::vector<io::talos::GroundTruthRobot> gt_robots;
     Eigen::Vector3d live_odom = camera.gimbal_in_world();
     camera.client().peek_odom_pos(live_odom);
     const bool has_gt = camera.client().peek_ground_truth(gt_robots);
-    const bool sim_following = camera.client().peek_sim_following();
     tools::SimMetricsSnapshot gsnap{};
     if (has_gt) {
       auto gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
       gsnap = gt_metrics.update(
-        t_sec, muzzle_ypr, command.control && sim_following, command.yaw, command.pitch,
-        command.shoot && sim_following, bullet_speed, gt_plates, muzzle_origin, self_vel);
+        t_sec, muzzle_ypr, active_control, command.yaw, command.pitch, active_fire, bullet_speed,
+        gt_plates, muzzle_origin, self_vel, nullptr, has_sim_rt ? sim_new_shots : -1);
     }
 
     view.command_yaw = command.yaw;
     view.command_pitch = command.pitch;
     view.ref_yaw = command.yaw;
     view.ref_pitch = command.pitch;
-    view.control = command.control;
-    view.shoot = command.shoot;
+    view.control = active_control;
+    view.shoot = active_fire;
     view.aim_valid = aimer.debug_aim_point.valid;
     if (view.aim_valid) {
       view.aim_x = aimer.debug_aim_point.xyza[0];
@@ -1109,8 +1168,17 @@ int main(int argc, char * argv[])
     view.hit_rate = msnap.hit_rate;
     view.fire_duty = msnap.fire_duty;
     view.yaw_err_rms = msnap.yaw_err_rms;
-    view.has_sim_metrics = has_gt;
-    if (has_gt) {
+    view.has_sim_metrics = has_sim_rt || has_gt;
+    if (has_sim_rt) {
+      const uint32_t sim_shots = sim_fire_tracker.shots_since_reset(sim_rt);
+      const uint32_t sim_resolved = sim_fire_tracker.resolved_since_reset(sim_rt);
+      const uint32_t sim_hits = sim_fire_tracker.hits_since_reset(sim_rt);
+      view.sim_shots = sim_shots;
+      view.sim_hits = sim_hits;
+      view.sim_resolved_shots = sim_resolved;
+      view.sim_hit_rate =
+        (sim_resolved > 0) ? (static_cast<double>(sim_hits) / sim_resolved) : 0.0;
+    } else if (has_gt) {
       view.sim_shots = gsnap.shots;
       view.sim_hits = gsnap.hits;
       view.sim_resolved_shots = gsnap.resolved;

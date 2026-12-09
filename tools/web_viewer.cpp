@@ -437,8 +437,12 @@ void WebViewer::Impl::handle(int fd)
 void WebViewer::Impl::jpeg_loop()
 {
   uint64_t last_encoded_img_gen = 0;
+  auto next_tick = std::chrono::steady_clock::now();
   while (!stop) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    next_tick += std::chrono::milliseconds(16);  // ~60 FPS 绝对周期，避免 encode 耗时叠加掉帧
+    const auto now = std::chrono::steady_clock::now();
+    if (next_tick < now) next_tick = now;
+    std::this_thread::sleep_until(next_tick);
     if (client_count.load(std::memory_order_relaxed) == 0) continue;
 
     cv::Mat bgr_to_encode;
@@ -454,7 +458,7 @@ void WebViewer::Impl::jpeg_loop()
     if (bgr_to_encode.empty()) continue;
 
     std::vector<uint8_t> jpeg;
-    cv::imencode(".jpg", bgr_to_encode, jpeg, {cv::IMWRITE_JPEG_QUALITY, 60});
+    cv::imencode(".jpg", bgr_to_encode, jpeg, {cv::IMWRITE_JPEG_QUALITY, 55});
     if (jpeg.empty()) continue;
 
     std::string payload;
