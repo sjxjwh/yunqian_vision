@@ -119,6 +119,16 @@ struct GroundTruthRobot
   double vyaw = 0.0;                   // 偏航角速度 (rad/s)
 };
 
+struct SimRuntimeState
+{
+  uint64_t timestamp_ns = 0;
+  bool following = false;
+  bool manual_shoot = false;
+  uint32_t launch_count = 0;
+  uint32_t accurate_count = 0;
+  uint32_t resolved_count = 0;
+};
+
 // 仿真共享内存的消费者。仿真未启动时 connect 失败，调用方自行重试。
 class ShmClient
 {
@@ -151,6 +161,9 @@ public:
 
   // 非阻塞窥视仿真是否开启了自瞄跟随/发弹订阅（ShmMetaRegion::runtime_state.following）。
   bool peek_sim_following() const;
+
+  // 非阻塞窥视仿真运行态（自瞄跟随、手动开火与真实发射/命中统计）。
+  bool peek_runtime_state(SimRuntimeState & out) const;
 
   // 写云台指令。仿真侧只有一个消费者，本侧是唯一生产者。
   void send(const GimbalCmd & cmd);

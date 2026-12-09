@@ -199,8 +199,17 @@ struct alignas(64) RuntimeStateRaw
 {
   uint64_t timestamp_ns;
   uint8_t following;
-  uint8_t pad[55];
+  uint8_t manual_shoot;
+  uint8_t pad0[2];
+  uint32_t launch_count;
+  uint32_t accurate_count;
+  uint32_t resolved_count;
+  uint8_t pad[40];
 };
+static_assert(offsetof(RuntimeStateRaw, manual_shoot) == 9, "manual_shoot offset");
+static_assert(offsetof(RuntimeStateRaw, launch_count) == 12, "launch_count offset");
+static_assert(offsetof(RuntimeStateRaw, accurate_count) == 16, "accurate_count offset");
+static_assert(offsetof(RuntimeStateRaw, resolved_count) == 20, "resolved_count offset");
 
 struct alignas(64) MetaWithGt
 {
@@ -538,6 +547,19 @@ bool ShmClient::peek_sim_following() const
 {
   if (!connected() || meta_->size < sizeof(MetaWithGt)) return false;
   return static_cast<const MetaWithGt *>(meta_->addr)->runtime_state.following != 0;
+}
+
+bool ShmClient::peek_runtime_state(SimRuntimeState & out) const
+{
+  if (!connected() || meta_->size < sizeof(MetaWithGt)) return false;
+  const auto & rt = static_cast<const MetaWithGt *>(meta_->addr)->runtime_state;
+  out.timestamp_ns = rt.timestamp_ns;
+  out.following = (rt.following != 0);
+  out.manual_shoot = (rt.manual_shoot != 0);
+  out.launch_count = rt.launch_count;
+  out.accurate_count = rt.accurate_count;
+  out.resolved_count = rt.resolved_count;
+  return true;
 }
 
 void ShmClient::send(const GimbalCmd & cmd)

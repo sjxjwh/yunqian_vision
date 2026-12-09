@@ -75,8 +75,11 @@ description: 单人视觉-电控实车自瞄联合自动调试工作流。适用
 1. 核对电控临时安全宏（软限位 + 底盘零力）与上位机 `--no-fire --web`。
 2. 核验小电脑相机与推理帧率稳定（如 `100 fps`）、能检出目标装甲板。
 3. 核验串口上行（1000 Hz、0 CRC 错）与下行模式切换（`IDLE` ↔ `AUTO_AIM`）。
-4. 若为新结构/新云台，先在安全幅值内运行端到端系统辨识（`real_gimbal_sysid` + `fit_gimbal_tf.py`），记录 `wn / zeta / tau_d / a_max`。
-   - **原则**：若下位机已含速度/加速度前馈，上位机 `gimbal_yaw_wn` / `gimbal_pitch_wn` 保持 `0.0`，避免植物逆 MPC 与下位机前馈叠加放大过冲。
+4. **三阶段端到端系统辨识（配合 `gimbal-sysid` Skill）**：若为新结构/新云台或刚改完电控 LQR/前馈参数，先在安全幅值内运行带**零直流反码重复 PRBS** 的端到端辨识（`./tools/run_real_sysid.sh ... --mode full` + `tools/fit_gimbal_tf.py`），逐项核验：
+   - **Stage 2 非参数自检**：Welch 平均相干度 $\bar{\gamma}^2 > 0.85$、角度-角速度一致性 $\alpha \in [0.85, 1.15]$ 且 $\text{corr} > 0.95$（一眼排除符号反接、滤波过度衰减或丢帧）、免模型峰值延迟 `peak_lag_ms` 与拟合 `tau_d` 一致；
+   - **Stage 3 复频响反查与门控**：确认输出 `[PASS]` 且高相干复频响误差 `frf_match_err_pct < 20%`（防止高 $R^2$ 掩盖低频摩擦/非线性畸变），再记录 `wn / zeta / tau_d / a_max`；若输出 `[REJECT]`，按 `fail_reasons` 排查后再继续，切勿直接写入 YAML；
+   - **电控侧物理对象 $J, B$ 辨识协作**：若电控需要重测 $J, B$ 重算 LQR（如 Reborn PRBS-ISID 方案），提醒关闭该轴 LESO 补偿（`comp_gain = 0`）、喂原始陀螺仪、核对力矩标度 $K_t$ 与多轮取均值（详见 `gimbal-sysid` Skill）；
+   - **控制架构原则**：若下位机已含速度/加速度前馈，上位机 `gimbal_yaw_wn` / `gimbal_pitch_wn` 保持 `0.0`，避免植物逆 MPC 与下位机前馈叠加放大过冲。
 
 ### 阶段 2：观测层解耦排障（先静止，再运动）
 

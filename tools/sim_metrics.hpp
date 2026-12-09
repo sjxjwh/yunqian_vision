@@ -74,13 +74,15 @@ public:
 
   // 每帧调用一次，返回最新统计快照。
   // muzzle_ypr 为真实炮口朝向（ZYX 欧拉角，弧度，pitch 抬头为负），muzzle_origin 为炮口在视觉世界系坐标。
+  // force_shots < 0 时按 control && fire_cmd && fire_interval_ 自动发弹；
+  // force_shots >= 0 时严格按外部真实发弹事件数发射（0=不发弹，>0=按当前炮口发射对应发数）。
   SimMetricsSnapshot update(
     double t_sec, const Eigen::Vector3d & muzzle_ypr, bool control, double plan_yaw,
     double plan_pitch, bool fire_cmd, double bullet_speed,
     const std::vector<SimArmorPlate> & armors,
     const Eigen::Vector3d & muzzle_origin = Eigen::Vector3d::Zero(),
     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero(),
-    uint64_t * out_fired_shot_id = nullptr);
+    uint64_t * out_fired_shot_id = nullptr, int force_shots = -1);
 
   void reset();
 
