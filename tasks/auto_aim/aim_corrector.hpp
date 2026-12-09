@@ -72,9 +72,23 @@ public:
 
   explicit AimCorrector(const std::string & config_path);
 
-  /// 新的发射事件。t_fire 已含 fire_delay；R 为发射时刻的 R_gimbal2world；
+  /// 每帧（或每次拿到云台姿态）记录姿态历史，供发射时按 fire_delay 回溯出膛瞬间姿态。
+  /// R_gimbal2world 为该时刻云台->世界旋转，origin 为出膛点（云台相对系，z 为 NaN 时用 muzzle_z_offset_）。
+  /// 仿真与实机共用：仿真每帧推 SHM muzzle 姿态，实机每次串口姿态到达推 IMU 姿态。
+  void push_pose(
+    Clock::time_point t, const Eigen::Matrix3d & R_gimbal2world,
+    const Eigen::Vector3d & origin =
+      Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN()));
+
+  /// 新的发射事件（实机同源接口）。t_feedback 为检测到发射计数跳变的时刻；
+  /// 内部出膛时刻 t_fire = t_feedback + fire_delay，并从姿态历史插值出膛 R 与 origin。
+  /// stop_range 为最大有效采样距离（建议传入目标距离 - 0.15m，避免匹配撞击反弹后的弹丸）。
+  /// 返回 false 表示姿态历史不足（t_fire 超出缓冲范围），该发被丢弃。
+  bool add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range = 25.0);
+
+  /// 新的发射事件（显式姿态重载，保留给离线测试/已知精确出膛姿态的场景）。
+  /// t_fire 已含 fire_delay；R 为发射时刻的 R_gimbal2world；
   /// origin 为出膛点世界坐标（若 z 为 NaN 则退回 {0, 0, muzzle_z_offset_}）；
-  /// stop_range 为最大有效采样距离（建议传入目标距离 - 0.15m，避免匹配撞击反弹后的弹丸）
   void add_shot(
     Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
     const Eigen::Vector3d & origin =
@@ -125,10 +139,18 @@ private:
     double range;
   };
 
+  struct PoseSample
+  {
+    Clock::time_point t;
+    Eigen::Quaterniond q;      // R_gimbal2world 对应的四元数（归一化）
+    Eigen::Vector3d origin;    // 出膛点（云台相对系）；z 为 NaN 表示未显式给出
+  };
+
   mutable std::mutex mtx_;
   BulletDetector det_;
   std::deque<Shot> shots_;
   std::deque<Result> results_;
+  std::deque<PoseSample> poses_;  // 姿态历史环形缓冲（按时间单调）
   std::vector<BulletBlob> last_blobs_;
   std::vector<BulletBlob> matched_prev_;  // 上一帧配对上的检测，给帧差免检
   std::vector<cv::Rect> last_rois_;
@@ -150,8 +172,17 @@ private:
   double min_shots_ = 5;        // 至少几发才给建议 / 自动写入
   double detect_all_ = 0;       // 1 = 全图检测（调 HSV 用，较耗时）
 
+  double pose_history_s_ = 2.0;  // 姿态历史保留时长 (s)，需 > max_flight_ + fire_delay
+
   static Eigen::Vector3d sim_pos(const Shot & s, double t);
   void finalize(const Shot & s);
+  /// 在姿态历史中插值 t_query 时刻的出膛姿态；历史不足返回 false（需已持有 mtx_）
+  bool sample_pose(
+    Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out) const;
+  /// 生成虚拟弹丸并入队（需已持有 mtx_）
+  void add_shot_locked(
+    Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
+    const Eigen::Vector3d & origin, double stop_range);
   bool estimate(double & ey, double & ep, double & sy, double & sp, int & n) const;
   void maybe_auto_apply();
   void maybe_sync_sigma();

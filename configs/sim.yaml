@@ -61,9 +61,11 @@ auto_fire: true
 #####-----planner参数-----#####
 use_planner: true
 muzzle_z_offset: 0.097 # m，仿真炮口相对云台原点的高度差
-# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：仿真默认关闭空气阻力用 0.0；
-# 实车 17mm 弹丸约 0.0204，仿真开启 aerodynamics 时按 Cd=0.22516 约 0.0098。
-air_k: 0.0
+# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：daedalus 仿真 .sim/run/config.toml 开启
+# [projectile.aerodynamics]（rho=1.225, Cd=0.22516, d=0.017, m=0.0032）-> k1=0.0098，
+# 物理二次阻力 F=-k*|v|*v，与视觉 Trajectory3D 同构；实车 17mm 弹丸 Cd=0.47 对应 0.02043。
+# 之前误填 0.0：AimCorrector 虚拟弹丸按无阻力飞，8m 落点偏差约 26mm/0.19°，闭环被模型系统误差污染。
+air_k: 0.0098
 fire_thresh: 0.005
 shoot_offset: 2
 fire_margin: 0.85
@@ -132,7 +134,9 @@ R_camera2gimbal: [0, 0.422618, 0.906308, -1, 0, 0, 0, -0.906308, 0.422618]
 t_camera2gimbal: [0.060025, 0.002017, 0.196342]
 
 #####-----弹道闭环 AimCorrector 参数（对齐仿真 HDR 过曝荧光绿弹丸 H:50~72, S:50+, V:180+）-----#####
-fire_delay: 0.040
+# 仿真弹丸即时出膛（daedalus 无拨弹机械延迟），fire_delay 必须为 0；
+# 之前误填 0.040（实机值）导致虚拟弹丸比真实弹丸晚 40ms 出发，相位差恒定存在。
+fire_delay: 0.0
 bullet_h_lo: 50
 bullet_h_hi: 72
 bullet_s_min: 50

@@ -204,6 +204,7 @@ AimCorrector::AimCorrector(const std::string & config_path)
   max_step_ = yaml_or(y, "corrector_max_step", max_step_);
   min_shots_ = yaml_or(y, "corrector_min_shots", min_shots_);
   sync_sigma_ = yaml_or(y, "corrector_sync_sigma", sync_sigma_);
+  pose_history_s_ = yaml_or(y, "corrector_pose_history_s", pose_history_s_);
   det_.h_lo = yaml_or(y, "bullet_h_lo", det_.h_lo);
   det_.h_hi = yaml_or(y, "bullet_h_hi", det_.h_hi);
   det_.s_min = yaml_or(y, "bullet_s_min", det_.s_min);
@@ -231,6 +232,64 @@ AimCorrector::AimCorrector(const std::string & config_path)
   reg("corrector.detect_all", "全图检测弹丸（调 HSV 用，较耗 CPU）(0/1)", 0, 1, detect_all_, "", 1);
 }
 
+void AimCorrector::push_pose(
+  Clock::time_point t, const Eigen::Matrix3d & R_gimbal2world, const Eigen::Vector3d & origin)
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  // 丢弃乱序/过旧的样本（实机串口与仿真 SHM 都基本单调，偶发抖动直接丢弃保单调性）
+  if (!poses_.empty() && t <= poses_.back().t) return;
+  poses_.push_back({t, Eigen::Quaterniond(R_gimbal2world).normalized(), origin});
+  const auto t_min = t - std::chrono::duration_cast<Clock::duration>(
+                            std::chrono::duration<double>(pose_history_s_));
+  while (!poses_.empty() && poses_.front().t < t_min) poses_.pop_front();
+}
+
+bool AimCorrector::sample_pose(
+  Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out) const
+{
+  // 调用方需已持有 mtx_
+  if (poses_.size() < 2) return false;
+  if (t_query <= poses_.front().t || t_query > poses_.back().t) return false;
+  // 二分找第一个 t >= t_query 的位置
+  size_t lo = 0, hi = poses_.size() - 1;
+  while (lo + 1 < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (poses_[mid].t < t_query)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  const auto & a = poses_[lo];
+  const auto & b = poses_[hi];
+  const double tab = seconds(b.t - a.t);
+  const double taq = seconds(t_query - a.t);
+  const double k = (tab > 1e-9) ? std::clamp(taq / tab, 0.0, 1.0) : 0.0;
+  R_out = a.q.slerp(k, b.q).normalized().toRotationMatrix();
+  const bool a_ok = !std::isnan(a.origin.z());
+  const bool b_ok = !std::isnan(b.origin.z());
+  if (a_ok && b_ok)
+    origin_out = a.origin + k * (b.origin - a.origin);
+  else if (a_ok)
+    origin_out = a.origin;
+  else if (b_ok)
+    origin_out = b.origin;
+  else
+    origin_out = Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN());
+  return true;
+}
+
+bool AimCorrector::add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range)
+{
+  const auto t_fire = t_feedback + std::chrono::microseconds(
+                                      static_cast<int64_t>(fire_delay_ * 1e6));
+  std::lock_guard<std::mutex> lk(mtx_);
+  Eigen::Matrix3d R;
+  Eigen::Vector3d origin;
+  if (!sample_pose(t_fire, R, origin)) return false;
+  add_shot_locked(t_fire, R, v0, k, origin, stop_range);
+  return true;
+}
+
 Eigen::Vector3d AimCorrector::sim_pos(const Shot & s, double t)
 {
   double r, z;
@@ -239,6 +298,14 @@ Eigen::Vector3d AimCorrector::sim_pos(const Shot & s, double t)
 }
 
 void AimCorrector::add_shot(
+  Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
+  const Eigen::Vector3d & origin, double stop_range)
+{
+  std::lock_guard<std::mutex> lk(mtx_);
+  add_shot_locked(t_fire, R_gimbal2world, v0, k, origin, stop_range);
+}
+
+void AimCorrector::add_shot_locked(
   Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
   const Eigen::Vector3d & origin, double stop_range)
 {
@@ -253,7 +320,6 @@ void AimCorrector::add_shot(
   s.k = k;
   s.p0 = std::isnan(origin.z()) ? Eigen::Vector3d(0.0, 0.0, muzzle_z_offset_) : origin;
   s.stop_range = std::clamp(stop_range, 0.5, 25.0);
-  std::lock_guard<std::mutex> lk(mtx_);
   s.id = next_id_++;
   ++shots_total_;
   shots_.push_back(std::move(s));

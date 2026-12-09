@@ -410,13 +410,6 @@ int main(int argc, char * argv[])
     return nlohmann::json{{"ok", false}, {"msg", "unknown api"}}.dump();
   });
   auto last_corr_shot = std::chrono::steady_clock::time_point{};
-  struct PendingShot
-  {
-    auto_aim::AimCorrector::Clock::time_point t_fire;
-    double stop_range;
-  };
-  std::mutex pending_shots_mtx;
-  std::vector<PendingShot> pending_shots;
 
   cv::Mat img;
   std::chrono::steady_clock::time_point timestamp;
@@ -706,13 +699,13 @@ int main(int argc, char * argv[])
           const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
           if (corrector && sim_new_shots > 0) {
-            const auto sim_now = sim_tp(est_sim_ts_ns);
-            const auto t_fire = sim_now + std::chrono::microseconds(
-                                            static_cast<int64_t>(corrector->fire_delay() * 1e6));
+            // 实机同源：发射反馈时刻用视觉图像线程时间基准（camera.timestamp_ns 与姿态历史同源），
+            // 不用本线程 est_sim_ts_ns 外推时间，避免两线程时间基准不一致在云台转动时放大出膛相位误差。
+            const auto t_feedback = sim_tp(camera.timestamp_ns());
             const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-            std::lock_guard<std::mutex> lk(pending_shots_mtx);
-            pending_shots.push_back({t_fire, stop_r});
-            last_corr_shot = sim_now;
+            for (int i = 0; i < sim_new_shots; ++i)
+              corrector->add_shot(t_feedback, bullet_speed, air_k, stop_r);
+            last_corr_shot = t_feedback;
           }
 
           // 视觉重建与仿真实际均严格按仿真器真实发弹事件同步：
@@ -889,7 +882,10 @@ int main(int argc, char * argv[])
     Eigen::Vector3d gimbal_ypr = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
     Eigen::Matrix3d R_muzzle2world = camera.muzzle_quaternion().toRotationMatrix();
     Eigen::Vector3d muzzle_ypr = tools::eulers(R_muzzle2world, 2, 1, 0);
-    Eigen::Vector3d muzzle_origin = solver.R_gimbal2world() * camera.muzzle_in_gimbal();
+    // 出膛点必须与出膛方向（R_muzzle2world）用同一个旋转基准：真实弹丸出膛点/方向都源于
+    // gimbal_transform.rotation（SHM muzzle 姿态），若误用 solver.R_gimbal2world()（多 +25°
+    // pose_correction）会把出膛点压低约 6.4mm，等效 pitch 恒定偏低 ~0.17°（与实测 -0.19° 吻合）。
+    Eigen::Vector3d muzzle_origin = R_muzzle2world * camera.muzzle_in_gimbal();
 
     double gimbal_yaw_vel = 0.0;
     double gimbal_pitch_vel = 0.0;
@@ -909,22 +905,9 @@ int main(int argc, char * argv[])
     last_rate_ts_ns = camera.timestamp_ns();
 
     if (corrector) {
-      std::vector<PendingShot> due;
-      {
-        std::lock_guard<std::mutex> lk(pending_shots_mtx);
-        for (auto it = pending_shots.begin(); it != pending_shots.end();) {
-          if (img_sim_tp >= it->t_fire) {
-            due.push_back(*it);
-            it = pending_shots.erase(it);
-          } else {
-            ++it;
-          }
-        }
-      }
-      for (const auto & ps : due) {
-        // 用真实出膛时刻的炮口姿态与出膛坐标生成虚拟弹丸
-        corrector->add_shot(ps.t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, ps.stop_range);
-      }
+      // 实机同源：每帧把当前 muzzle 姿态推入历史缓冲；launch_count 跳变时由 AimCorrector
+      // 按 fire_delay 回溯出膛瞬间姿态，不再用"发现跳变那一帧"的姿态冒充出膛姿态。
+      corrector->push_pose(img_sim_tp, R_muzzle2world, muzzle_origin);
       corrector->update(img, img_sim_tp, solver);
     }
 
@@ -1125,10 +1108,10 @@ int main(int argc, char * argv[])
     const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
     if (corrector && sim_new_shots > 0) {
-      const auto t_fire = img_sim_tp + std::chrono::microseconds(
-                                         static_cast<int64_t>(corrector->fire_delay() * 1e6));
+      // 实机同源：发射反馈时刻即当前图像仿真时间，姿态由 AimCorrector 按 fire_delay 回溯历史
       const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-      corrector->add_shot(t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, stop_r);
+      for (int i = 0; i < sim_new_shots; ++i)
+        corrector->add_shot(img_sim_tp, bullet_speed, air_k, stop_r);
       last_corr_shot = img_sim_tp;
     }
 
