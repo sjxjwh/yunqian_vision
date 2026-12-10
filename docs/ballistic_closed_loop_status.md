@@ -197,10 +197,10 @@
    **配置不一致**：先让用户决定 §0.3。
    **6 m 偶发识别错误**：`known_issues.md` KI-006，未查，测试暂不用 6 m；识别上限约 6 m，8 m 以上检不出，不要降 `min_confidence` 扩距（会误检地板）。
 
-1. **小陀螺 `ey`（P0）**：找 `-8.6 ms` 的来源，读 `.sim/daedalus/src/systems/gimbal_pid.rs` 与 `sim_gimbal_model` 里 muzzle 姿态的计算时机；确认后再决定 `fire_pose_offset` 在仿真里取多少。实机的值要单独标定。
-2. **静止靶 `ep ≈ -0.2°`（P0）**：剩下的怀疑只有仿真弹丸物理。可做：读出膛点 1.6 cm 差异与相机位置是否真的反向抵消；用 `AIM_CORR_CROPS` 在不同弹速、距离下对比 `d_y`。收益有限（3 m 处 11 mm）。
+1. **（已解决，见 §0.6）小陀螺 `ey` 的 `-8.6 ms`**：来源是 daedalus 发射计数晚一帧发布，已在仿真器修复，`ey` 对 `wy` 斜率 `-0.49 → -0.064°/(rad/s)`。剩余待办：用 `--dump-shots` 复测小陀螺命中率是否因此变化（`fire_latency_s: 0.025` 是在修复前扫的，可能需要重扫）。
+2. **（已大幅缩小，见 §0.6）静止靶 `ep ≈ -0.2°`**：由出膛点旋转基准错误与发射时刻错误叠加抵消造成，修正后 2~5 m 为 `+0.02°~+0.07°`。残余常数（约 1~2 px）和 `ey ≈ +0.018°` 未查，收益有限。
 3. **验证闭环**：只验证了“估计稳定”，没有开 `auto_apply`、把 `-ep` 写回 offset 看残差是否收敛到 0，也没有在小陀螺下做这一步。
-4. **弹开/前一发弹丸污染**：满射频时画面里同时有多发弹丸，`range>3.3 m` 的样本会匹配到别的弹丸（裁剪图可见）。可把 `stop_r` 余量从 0.15 m 加大做对照，未做。
+4. **（已处理，见 §0.7）弹开/前一发弹丸污染**：`stop_r` 改为 `target_front - 0.30`，`corrector_gate_px` 70→15。剩余待办：检测半径一致性检查（拒绝与预期弹丸半径相差过大的斑块）；`corrector_gate_px` 与 `stop_r` 余量在实机需单独标定，实机经验见 [`real_robot_tuning_guide.md`](real_robot_tuning_guide.md) §5.1。
 5. **standard_mpc 实机接入 AimCorrector（实机同源最后一块）**：`io::Gimbal` 已有姿态历史 + SLERP + `bullet_count`。接入模式与仿真一致——每帧 `push_pose`、`bullet_count` 跳变时 `add_shot(t_feedback,...)`，实机 `fire_delay` 标定为拨弹机械延迟，`fire_pose_offset` 标定为指令到枪口实际姿态的延迟。**会改变实机行为，需实机在场。** 参考 sim_standard.cpp 的接法。
 6. **视觉帧率（P1）**：降 SimCameraModel 退化质量或恢复 detect 传统精修开销评估。
 
