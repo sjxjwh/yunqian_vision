@@ -32,6 +32,8 @@ ScenarioResult run_closed_loop(
   auto_aim::Planner planner(config_path);
   // 跑打补偿单元测试固定使用几何 fire_margin，避免受 YAML 远距 Peek 阈值影响断言
   planner.set_fire_prob_thresh(0.0);
+  // 本测试的发弹是即时出膛（无决策到出膛延迟），不应受 YAML 里仿真 fire_latency_s 影响
+  planner.set_fire_latency(0.0);
   auto gimbal_model = io::SimGimbalModel::from_yaml(config_path);
   const double bullet_speed = 25.0;
   const double air_k = planner.air_k();

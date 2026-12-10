@@ -147,6 +147,9 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_delay_jitter_s"]) {
     fire_delay_jitter_s_ = std::max(0.0, yaml["fire_delay_jitter_s"].as<double>());
   }
+  if (yaml["fire_latency_s"]) {
+    fire_latency_s_ = std::clamp(yaml["fire_latency_s"].as<double>(), 0.0, 0.1);
+  }
   if (yaml["max_fire_rate_hz"]) {
     max_fire_rate_hz_.store(
       std::clamp(yaml["max_fire_rate_hz"].as<double>(), 1.0, 25.0), std::memory_order_relaxed);
@@ -766,7 +769,9 @@ Plan Planner::plan(
   // 回退 active_delay_time_ 到“此刻开火、子弹飞抵目标时 (now + fly_time)”的真实装甲板位姿（含自身跑打位移），
   // 用 3D 弹道与所有正面装甲板直接求交，在保证 >90% 命中率的同时最大化连续开火区间（含换板过渡期）。
   Target hit_now = target;
-  if (active_delay_time_ > 0.0) hit_now.predict(-active_delay_time_, active_self_motion_.vel);
+  // 开火决策到弹丸真正出膛还有 fire_latency_s_（指令传输 + 下位机/仿真帧相位），评估的是出膛时刻
+  const double hit_shift = fire_latency_s_ - active_delay_time_;
+  if (std::abs(hit_shift) > 1e-9) hit_now.predict(hit_shift, active_self_motion_.vel);
 
   {
     const auto & x = hit_now.ekf_x();

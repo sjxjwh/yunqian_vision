@@ -145,6 +145,7 @@ public:
     gun_sigma_pitch_rad_.store(std::clamp(sp_deg, 0.0, 5.0) * D2R, std::memory_order_relaxed);
   }
   void set_fire_delay_jitter(double jitter_s) { fire_delay_jitter_s_ = std::max(0.0, jitter_s); }
+  void set_fire_latency(double latency_s) { fire_latency_s_ = std::clamp(latency_s, 0.0, 0.1); }
 
   void set_fire_tactical_mode(FireTacticalMode mode)
   {
@@ -207,6 +208,7 @@ private:
   int last_fire_plate_id_ = -1;
   FireResidualMLP fire_mlp_;
   double fire_delay_jitter_s_ = 0.005;         // 发弹延迟随机抖动标准差 (s)
+  double fire_latency_s_ = 0.0;                // 开火决策到弹丸真正出膛的确定性延迟 (s)，0 表示按"此刻出膛"评估
   double muzzle_z_offset_ = 0.0;
   double air_k_ = 0.0;
   double fire_thresh_;
