@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <opencv2/opencv.hpp>
@@ -11,6 +12,7 @@
 
 #include "io/camera.hpp"
 #include "io/dm_imu/dm_imu.hpp"
+#include "tasks/auto_aim/aim_corrector.hpp"
 #include "tasks/auto_aim/aimer.hpp"
 #include "tasks/auto_aim/multithread/commandgener.hpp"
 #include "tasks/auto_aim/multithread/mt_detector.hpp"
@@ -34,6 +36,7 @@
 const std::string keys =
   "{help h usage ? |                        | 输出命令行参数说明 }"
   "{no-fire        | false                  | 禁止发弹（强制 fire=false，仅跟随目标） }"
+  "{corrector      | false                  | 启用视觉弹道闭环 AimCorrector（只估计与显示，不自动写零偏；默认关闭） }"
   "{force-aim      | false                  | 忽略电控 mode，强制进入自瞄跟随模式 }"
   "{web            | false                  | 开启 WebViewer 实时画面与跟踪曲线 }"
   "{port p         | 8090                   | WebViewer 监听端口 }"
@@ -52,6 +55,7 @@ int main(int argc, char * argv[])
   }
   const auto config_path = cli.get<std::string>("@config-path");
   const bool no_fire = cli.get<bool>("no-fire");
+  const bool enable_corrector = cli.get<bool>("corrector");
   const bool force_aim = cli.get<bool>("force-aim");
   const bool enable_web = cli.get<bool>("web");
   const auto web_port = static_cast<uint16_t>(cli.get<int>("port"));
@@ -87,8 +91,12 @@ int main(int argc, char * argv[])
   }
 
   tools::logger()->info(
-    "[StandardMPC] 启动: config={} | no_fire={} | force_aim={} | web={}:{} | record={}",
-    config_path, no_fire, force_aim, enable_web, web_port, enable_record);
+    "[StandardMPC] 启动: config={} | no_fire={} | force_aim={} | web={}:{} | record={} | corrector={}",
+    config_path, no_fire, force_aim, enable_web, web_port, enable_record, enable_corrector);
+
+  // 必须声明在 gimbal 之前：gimbal 读线程里的回调引用它们，析构顺序是逆序，gimbal 先停读线程再销毁它们
+  std::unique_ptr<auto_aim::AimCorrector> corrector;
+  std::atomic<double> corrector_stop_range{25.0};  // 规划线程按当前目标更新，发射回调读取
 
   io::Gimbal gimbal(config_path);
   if (sync_recorder) {
@@ -99,6 +107,40 @@ int main(int argc, char * argv[])
 
   auto_aim::YOLO yolo(config_path, false);
   auto_aim::Solver solver(config_path);
+
+  // 视觉弹道闭环（可选，默认关闭，行为与不带该参数时完全一致）。
+  // 实机同源接入：串口 1 kHz 姿态回调里 push_pose；bullet_count 跳变时 add_shot；
+  // 视觉主循环每帧 update。只估计、不写零偏（corrector.auto_apply 默认 0），结果经 WebViewer 查看。
+  double air_k = 0.0;
+  double camera_latency_ms = 0.0;
+  try {
+    auto y = YAML::LoadFile(config_path);
+    if (y["air_k"]) air_k = y["air_k"].as<double>();
+    if (y["camera_latency_ms"]) camera_latency_ms = y["camera_latency_ms"].as<double>();
+  } catch (const std::exception &) {
+  }
+  if (enable_corrector) {
+    corrector = std::make_unique<auto_aim::AimCorrector>(config_path);
+    gimbal.set_sample_callback(
+      [&corrector, &corrector_stop_range, air_k, last_count = std::optional<uint16_t>{}](
+        const tools::SyncImuSample & s) mutable {
+        corrector->push_pose(s.t, s.q.toRotationMatrix());
+        // uint16 自然回绕：用差值判断本次新增发数；首个样本只记录基准，避免上电误触发
+        if (last_count) {
+          const uint16_t n_new = static_cast<uint16_t>(s.bullet_count - *last_count);
+          // 差值异常大（串口重连/电控复位）或弹速无效时不当作发射：宁可少估，也不用假弹速污染估计
+          if (n_new > 0 && n_new < 20 && s.bullet_speed > 5.0f) {
+            for (uint16_t i = 0; i < n_new; ++i)
+              corrector->add_shot(s.t, s.bullet_speed, air_k, corrector_stop_range.load());
+          }
+        }
+        last_count = s.bullet_count;
+      });
+    tools::logger()->info(
+      "[StandardMPC] 弹道闭环已启用：air_k={} | 仅估计不写零偏 | 实机 fire_delay / fire_pose_offset / "
+      "corrector_gate_px 需单独标定",
+      air_k);
+  }
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
@@ -142,6 +184,15 @@ int main(int argc, char * argv[])
           planner.plan(target, gs.bullet_speed, Eigen::Vector2d(gs.yaw, gs.pitch), 0.0, self_motion);
         if (no_fire || cur_mode != io::GimbalMode::AUTO_AIM) plan.fire = false;
 
+        // 弹道闭环：虚拟弹丸在最前装甲面前结算，避免计入撞板弹开后的弹丸（仿真同口径，见
+        // docs/ballistic_closed_loop_status.md §0.7；余量 0.30 m 含 EKF 深度误差与炮口前移，实机需复核）
+        if (corrector && target.has_value()) {
+          const auto ex = target->ekf_x();
+          const double center = std::hypot(ex[0], ex[2]);
+          corrector_stop_range.store(
+            center > 0.8 ? std::max(0.6, center - ex[8] - 0.30) : 25.0, std::memory_order_relaxed);
+        }
+
         {
           std::lock_guard<std::mutex> lk(plan_mtx);
           latest_plan = plan;
@@ -184,6 +235,13 @@ int main(int argc, char * argv[])
     if (recorder) recorder->record(img, q, t);
     if (sync_recorder) sync_recorder->record_frame(img, t);
     solver.set_R_gimbal2world(q);
+    // update 会保留 img 引用做下一帧帧差，之后不能再往 img 上画；viewer 绘制用的是 img.clone()
+    // 图像时刻与姿态同一时间轴：Gimbal::q(t) 会把查询时刻前移 camera_latency_ms，这里保持一致
+    if (corrector) {
+      corrector->update(
+        img, t - std::chrono::microseconds(static_cast<int64_t>(std::llround(camera_latency_ms * 1000.0))),
+        solver);
+    }
 
     std::list<auto_aim::Armor> armors_vis;
     std::list<auto_aim::Target> targets_vis;
@@ -279,6 +337,8 @@ int main(int argc, char * argv[])
       view.ref_pitch = lp.ref_pitch;
       view.control = lp.control;
       view.shoot = lp.fire;
+
+      if (corrector) view.corrector_json = corrector->status().dump();
 
       cv::Mat vis = img.clone();
       if (focus_roi.width < img.cols || focus_roi.height < img.rows) {

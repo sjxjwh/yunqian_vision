@@ -5,7 +5,7 @@
 | 脚本 | 用途 | 常用示例 |
 |---|---|---|
 | `scripts/run_sim.sh` | **仿真闭环一键启动**（`daedalus` + `sim_standard`，`Ctrl+C` 同时退出） | `./scripts/run_sim.sh`<br>`./scripts/run_sim.sh --profile`<br>`./scripts/run_sim.sh --vision-only`<br>无人值守简单场景见 `docs/local_dev_platform.md` §11（`DAEDALUS_SCENE=simple` 等） |
-| `scripts/run_standard.sh` | **实机自瞄启动**（`standard_mpc`，默认 `--no-fire --web` 安全调试） | `./scripts/run_standard.sh`<br>`./scripts/run_standard.sh --live`<br>`./scripts/run_standard.sh --live --web` |
+| `scripts/run_standard.sh` | **实机自瞄启动**（`standard_mpc`，默认 `--no-fire --web` 安全调试） | `./scripts/run_standard.sh`<br>`./scripts/run_standard.sh --live`<br>`./scripts/run_standard.sh --live --web`<br>`./scripts/run_standard.sh --live --corrector`（可选弹道闭环，默认关闭；先调完基础功能再用，见 `docs/real_robot_tuning_guide.md` §5.1） |
 | `scripts/run_camera_web.sh` | **相机 Web 预览与无损抓拍**（`camera_web_test`） | `./scripts/run_camera_web.sh`<br>`./scripts/run_camera_web.sh -p 8091` |
 | `scripts/run_tests.sh` | **离线单元测试**（5 项核心单测，不依赖硬件） | `./scripts/run_tests.sh`<br>`./scripts/run_tests.sh --build` |
 | `scripts/build.sh` | **快捷编译**（自动识别 `.deps/toolchain.cmake` 或系统依赖） | `./scripts/build.sh sim`<br>`./scripts/build.sh real`<br>`./scripts/build.sh sim_standard` |

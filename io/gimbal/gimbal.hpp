@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #include "serial/serial.h"
 #include "tools/sync_recorder.hpp"
@@ -87,7 +88,8 @@ public:
 
   void send(io::VisionToGimbal VisionToGimbal);
 
-  /// 注册高频串口/IMU 样本回调（在 read_thread 中 1000 Hz 触发，用于 SyncRecorder 同步录制）
+  /// 注册高频串口/IMU 样本回调（在 read_thread 中 1000 Hz 触发，用于 SyncRecorder 同步录制、
+  /// AimCorrector 姿态历史等）。可多次调用，回调按注册顺序依次触发，互不覆盖；回调内不要做耗时操作。
   void set_sample_callback(std::function<void(const tools::SyncImuSample &)> cb);
 
 private:
@@ -125,7 +127,7 @@ private:
     queue_{1000};
 
   mutable std::mutex callback_mtx_;
-  std::function<void(const tools::SyncImuSample &)> sample_callback_;
+  std::vector<std::function<void(const tools::SyncImuSample &)>> sample_callbacks_;
 
   bool read(uint8_t * buffer, size_t size);
   void read_thread();
