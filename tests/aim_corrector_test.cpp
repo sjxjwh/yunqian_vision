@@ -42,6 +42,9 @@ int main()
   auto_aim::Aimer aimer(cfg);
   auto_aim::Planner planner(cfg);
   auto_aim::AimCorrector corrector(cfg);
+  // 本测试注入 1.25° / -0.85° 的大系统误差（约 40~50 px），需要宽配对门限；
+  // configs/sim.yaml 的 corrector_gate_px 面向真实小误差场景（15 px），这里显式放宽。
+  tools::RuntimeParams::instance().set("corrector.gate_px", 70.0);
 
   const double v0 = 25.0;
   const double k1 = tools::RM_17MM_DRAG_K;

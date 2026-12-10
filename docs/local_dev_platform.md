@@ -140,3 +140,78 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 2. OpenVINO 版本是否锁定 2024.6.0（NUC 与板上一致）还是允许更新版本。
 3. NUC 路径是否长期保留为第二后端（当前无 NUC 硬件，但可能有使用 NUC 的机器人）。
 4. `best2-sim.onnx` 的训练数据来源与适用范围。
+
+## 11. 仿真简单测试场景与坐标系约定（2026-12-10）
+
+用于脱离比赛地图、无人值守地自动测自瞄（命中率、跟随曲线、弹道闭环）。仿真器源码在 `.sim/daedalus/`（gitignored），下列改动只在本机，换机器需按本节重做。均由环境变量开启，不设置时行为与原来完全一致。
+
+### 11.1 环境变量
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `DAEDALUS_SCENE=simple` | 只加载地面，生成我方步兵（原点）与 1 台蓝方步兵；不加载前哨站、科技核心、能量机关、标定板、英雄 | 比赛地图 |
+| `DAEDALUS_ENEMY_DIST` | 敌方车沿我方车正前方的距离（m） | `3.0` |
+| `DAEDALUS_ENEMY_LATERAL` | 敌方车横向偏移（m） | `0.0` |
+| `DAEDALUS_AUTO_SPIN=1` | 启动即让敌方小陀螺（等同按 `U`） | 关 |
+| `DAEDALUS_AUTO_AIM=1` | 启动即开自瞄跟随（等同按 `F5`） | 关 |
+| `DAEDALUS_GIMBAL_PITCH` | 我方云台初始 pitch（度，仿真器侧符号，见 11.2） | 不设置（0） |
+| `DAEDALUS_FLAT_GROUND` | 简单场景是否用 400×400 m 平板（顶面 y=0）代替比赛地面。`0` 恢复比赛地面（有坡、台阶，敌车在 5 m 左右会滑动，不能做距离扫描） | 平板 |
+| `DAEDALUS_ENEMY_PLATFORM_H` | 敌方车下方的静态平台高度（m，顶面 y=该值，橙色），敌车放在平台上；用于验证误差是否与敌车高度有关。0.8 m 会挡住部分装甲板，建议 ≤0.6 | `0`（无平台） |
+| `DAEDALUS_ENEMY_PLATFORM_SIZE` | 平台边长（m） | `1.4` |
+| `DAEDALUS_BULLET_DUMP=路径` | 逐帧导出弹丸世界坐标（ROS 系）与物理时钟：`frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`；daedalus 日志同时写 `[BulletSpawn] id fixed_elapsed wall_ns`。与 `AIM_CORR_DUMP` 的 `frame_seq` 对齐可做弹丸真值对比 | 关 |
+
+视觉侧（`sim_standard`）的诊断与推流开关：
+- `PLATFORM_DBG=高度,边长,距离`：第 300 帧把平台顶面角点经 `solver.world2pixel` 投影，存 `/tmp/opencode/plat_dbg.png`，用来单独检验相机外参/内参（与弹丸无关）。
+- `MUZZLE_DBG=1`：每 200 帧打印出膛点候选（`R_muzzle2world * m` 与 `R_gimbal2world * m`）。
+- `MUZZLE_ORIGIN_ROT=muzzle`：AimCorrector 虚拟弹丸出膛点还原为旧算法；默认用含 25° `pose_correction` 的云台旋转（与 daedalus 实测出膛点吻合到 0.1 mm，见 `ballistic_closed_loop_status.md` §0.6）。
+- `AIM_CORR_DUMP` 现有列：`id,t_flight,range,ey_deg,ep_deg,frame_seq,det_u,det_v,sim_u,sim_v,Px,Py,Pz`（`Px..Pz` 为 ROS 绝对坐标，可与 `DAEDALUS_BULLET_DUMP` 按 `frame_seq` 对齐）。
+
+> **仿真器源码不在 git 里**：`.sim/` 被 `.gitignore` 忽略，`.sim/daedalus` 的改动（平台、弹丸转储、发射计数发布顺序）换机器需按 §11.3 重做。同一工作区切换分支时仿真器是共用的。
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `EKF_DUMP=路径` | 把前 500 帧的 tracker 输入（装甲四点、云台四元数、自身速度）和输出状态缓存在内存，第 500 帧一次性写盘，供离线回放（KI-005）。逐帧写盘会改变时序，不要改成逐帧 flush | 关 |
+| `AIM_CORR_DUMP=路径` | 弹道闭环逐样本 CSV（`id,t_flight,range,ey_deg,ep_deg`），默认关闭 | 关 |
+| `AIM_CORR_CROPS=目录` | 存前 60 张配对弹丸的 24 px 放大裁剪图（洋红 `+` 检测、黄 `×` 虚拟投影），仅 `range>2 m` 的样本，默认关闭 | 关 |
+| `WEB_VIEWER_JPEG_THREADS` | 网页相机画面 JPEG 编码线程数（1~8）。1440×1080 单帧约 18 ms，单线程只有约 34 FPS；4 线程约 87~96 FPS。实机算力紧张时可降到 2 | `4` |
+| `WEB_VIEWER_JPEG_WIDTH` | 推流前把图缩到该宽度（0 不缩）。叠加层坐标仍按原图，前端用状态里的 `img_w/img_h` 还原。只影响网页，不影响视觉主循环输入 | `720` |
+
+推荐的无人值守启动命令：
+
+```bash
+DAEDALUS_SCENE=simple DAEDALUS_AUTO_SPIN=1 DAEDALUS_AUTO_AIM=1 DAEDALUS_GIMBAL_PITCH=-25 \
+  ./scripts/run_sim.sh --wayland --corrector --profile
+```
+
+验证结果：启动约 30 s 后日志为 `检出装甲 2、跟踪目标 1、control=true、dist=3.1m、bearing≈-0.8°、muzzle_pitch≈2°`，即敌方正对前方 3.1 m，自瞄已接管。
+
+### 11.2 坐标系与 pitch 符号约定（易错）
+
+- 仿真器世界系：`Y` 向上，重力 `-Y`；我方车朝 `-Z`，初始位置 `(0, 1, 0)`，所以敌方放在 `(lateral, 1, -dist)` 才在正前方。
+- 仿真器侧云台 pitch（`InfantryGimbal.pitch` 与云台节点 `Transform` 绕 X 轴旋转，限幅 ±0.785 rad）与视觉侧 `muzzle_pitch` **符号相反**，并且炮口模型自带 **25° 固定仰角**。实测：
+
+  | 仿真器初始 pitch | 日志 `muzzle_pitch` |
+  |---|---|
+  | `0°`（默认） | `-25°`（视觉约定负为向上，即炮口朝天） |
+  | `+25°` | `-50°` |
+  | `-25°` | `≈ 0°`（水平，正对 3 m 处的敌方车） |
+
+  换算：`muzzle_pitch(视觉, deg) = -25 - 仿真器 pitch(deg)`。要让炮口水平，设 `DAEDALUS_GIMBAL_PITCH=-25`。这个 25° 与视觉侧 `solver` 的 `+25°` `pose_correction` 对应。
+- `InfantryGimbal.pitch` 只是数据，真正的姿态是云台节点的 `Transform.rotation`；自瞄 PID 启用后会每帧从 `Transform` 反推 pitch 覆盖数据，所以初始 pitch 必须同时写 `Transform`（`setup.rs` 已如此处理），只写 `InfantryGimbal.pitch` 无效。
+- 默认场景下炮口朝天，因此只给敌方车而不改初始 pitch 时，`检出装甲` 会一直是 0。
+
+### 11.3 本机改动清单（`.sim/daedalus/`，便于重做）
+
+- `src/scene.rs`：`simple_scene_enabled()`、`load_simple_map()`、`LoadedMap::spawn_simple_robots()`，并在 `initialize_scene` 里按 `DAEDALUS_SCENE` 分支；敌方车带 `SlapperInfantry` + `ActiveSlapper`，使 `U` 作用于它。
+- `src/systems/controller.rs`：新增启动系统 `apply_env_defaults`（读 `DAEDALUS_AUTO_SPIN` / `DAEDALUS_AUTO_AIM`）；`src/main.rs` 的 `Startup` 里注册。
+- `src/setup.rs`：`setup_vehicle` 读 `DAEDALUS_GIMBAL_PITCH`，写入 `InfantryGimbal` 与云台节点 `Transform`。
+- `src/scene.rs`（2026-12-10 追加）：`load_simple_map` 默认改用 400×400 m 浅灰平板（顶面 y=0，静态碰撞体），代替比赛地面模型。原因：比赛地面有坡和台阶，敌车在 5 m 左右会滑动、各距离高度不一致，不能做静止靶距离扫描。`DAEDALUS_FLAT_GROUND=0` 恢复原地面。平板的颜色可能影响地板误检（未验证）。
+- `src/scene.rs`（2026-12-10 晚追加）：`load_simple_map` 之后的 `spawn_simple_robots` 读 `DAEDALUS_ENEMY_PLATFORM_H` / `DAEDALUS_ENEMY_PLATFORM_SIZE`，在敌车下生成静态平台（`Cuboid`、`RigidBody::Static`、环境碰撞层、橙色材质，中心 `y = H/2`），敌车 `y` 改为 `1.0 + H`。`H<=0` 时行为不变。
+- `src/talos/plugin.rs`（**修复，不是诊断**）：`publish_talos_runtime_state_system` 增加 `.after(process_subscription)`。原先该系统只排在 `advance_talos_frame_stamp` 之后，发射在 `process_subscription` 里，可能先发布后发射，`launch_count` 晚一帧出现，视觉的 `t_feedback` 晚约 8.7 ms（见 `ballistic_closed_loop_status.md` §0.6）。换机器必须重做这一条，否则 `fire_delay` 要补 `-0.0087`。
+- `src/talos/ground_truth.rs`：新增 `dump_bullets_system`（`Last`，`.after(advance_talos_frame_stamp)`，由 `DAEDALUS_BULLET_DUMP=路径` 开启，逐帧写 `frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`），在 `talos/plugin.rs` 注册。
+- `src/systems/projectile.rs`：`projectile_launch` 增加 `Res<Time<Fixed>>`，设了 `DAEDALUS_BULLET_DUMP` 时在 `commands.spawn(...).id()` 之后写 `[BulletSpawn] id fixed_elapsed wall_ns` 日志。
+- 编译：`./scripts/build_daedalus.sh`（约 15 s）。
+
+### 11.4 已知的配置不一致（待你确认）
+
+`.sim/run/config.toml` 当前 `[projectile.aerodynamics] enabled = false`（仿真弹丸无空气阻力），但 `configs/sim.yaml` 的 `air_k` 已按有阻力改为 `0.0098`。两者需一致：要么 `enabled = true`，要么 `air_k: 0.0`。2026-12-10 平地静止靶 2~6 m 对照显示两种配置的 `ep` 最多差 `0.07°`（详见 `ballistic_closed_loop_status.md` §0.3），不是主要误差来源，但实机弹丸有阻力，`air_k` 应保留。

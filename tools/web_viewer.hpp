@@ -92,6 +92,9 @@ struct ViewerFrame
 
   // 视觉弹道闭环（AimCorrector::status().dump()），为空表示未启用
   std::string corrector_json;
+
+  // 视觉主循环实测帧率（FPS，EMA 平滑），用于网页相机画面左上角显示；0 表示未统计
+  double vision_fps = 0.0;
 };
 
 // 本地网页：左图是相机画面，右图是用视觉估计重建的 3D 场景。

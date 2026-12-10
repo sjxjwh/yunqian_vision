@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <mutex>
 #include <optional>
@@ -399,6 +400,15 @@ int main(int argc, char * argv[])
         corrector->clear();
         return nlohmann::json{{"ok", true}, {"msg", "已清空弹道闭环样本"}}.dump();
       }
+      if (path == "api/corrector/zero_offset") {
+        // 直接把 planner/aimer 的 yaw/pitch 零偏归零（用于清除误应用的假偏差）
+        auto & rp = tools::RuntimeParams::instance();
+        rp.set("aimer.yaw_offset", 0.0);
+        rp.set("aimer.pitch_offset", 0.0);
+        rp.set("planner.yaw_offset", 0.0);
+        rp.set("planner.pitch_offset", 0.0);
+        return nlohmann::json{{"ok", true}, {"msg", "已将 yaw/pitch 零偏归零"}}.dump();
+      }
       if (path.rfind("api/corrector/auto", 0) == 0) {
         const bool on = (path.find("v=1") != std::string::npos);
         tools::RuntimeParams::instance().set("corrector.auto_apply", on ? 1.0 : 0.0);
@@ -410,13 +420,6 @@ int main(int argc, char * argv[])
     return nlohmann::json{{"ok", false}, {"msg", "unknown api"}}.dump();
   });
   auto last_corr_shot = std::chrono::steady_clock::time_point{};
-  struct PendingShot
-  {
-    auto_aim::AimCorrector::Clock::time_point t_fire;
-    double stop_range;
-  };
-  std::mutex pending_shots_mtx;
-  std::vector<PendingShot> pending_shots;
 
   cv::Mat img;
   std::chrono::steady_clock::time_point timestamp;
@@ -624,6 +627,7 @@ int main(int argc, char * argv[])
 
           io::Command command{plan.control, plan.fire, plan.yaw, plan.pitch};
           double distance = 0.0;
+          double target_front = 0.0;  // 最前装甲面的水平距离（中心距离 - 半径 r1）
           double target_bearing = 0.0;
           std::vector<tools::SimArmorPlate> sim_plates;
           if (opt_target.has_value()) {
@@ -631,6 +635,7 @@ int main(int argc, char * argv[])
             pred_tgt.predict(now, self_vel);
             auto state = pred_tgt.ekf_x();
             distance = std::hypot(state[0], state[2]);
+            target_front = distance - state[8];
             target_bearing = std::atan2(state[2], state[0]) * 180.0 / M_PI;
 
             const bool is_big = (pred_tgt.armor_type == auto_aim::ArmorType::big);
@@ -706,13 +711,16 @@ int main(int argc, char * argv[])
           const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
           if (corrector && sim_new_shots > 0) {
-            const auto sim_now = sim_tp(est_sim_ts_ns);
-            const auto t_fire = sim_now + std::chrono::microseconds(
-                                            static_cast<int64_t>(corrector->fire_delay() * 1e6));
-            const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-            std::lock_guard<std::mutex> lk(pending_shots_mtx);
-            pending_shots.push_back({t_fire, stop_r});
-            last_corr_shot = sim_now;
+            // 实机同源：发射反馈时刻用 runtime_state 自带的发射帧时间戳 sim_rt.timestamp_ns
+            // （与该帧弹丸出膛的 gimbal.rotation、姿态历史中该帧姿态同一 frame_stamp），
+            // 不用 camera.timestamp_ns()（视觉当前帧时刻，可能比发射帧晚 0~2 帧，
+            // 敌方旋转时这几帧时间差 × 云台角速度 = yaw 振荡偏差）。
+            const auto t_feedback = sim_tp(sim_rt.timestamp_ns);
+            // 弹丸撞上装甲板后会弹开，碰撞后的样本会污染 ey/ep：虚拟弹丸在最前装甲面前 0.30 m 结算（余量含 EKF 深度误差约 0.17 m、炮口前移 0.06 m）
+            const double stop_r = (distance > 0.8) ? std::max(0.6, target_front - 0.30) : 25.0;
+            for (int i = 0; i < sim_new_shots; ++i)
+              corrector->add_shot(t_feedback, bullet_speed, air_k, stop_r);
+            last_corr_shot = t_feedback;
           }
 
           // 视觉重建与仿真实际均严格按仿真器真实发弹事件同步：
@@ -878,10 +886,20 @@ int main(int argc, char * argv[])
   }
 
   auto last_vis_tp = std::chrono::steady_clock::time_point{};
+  double vision_fps_ema = 0.0;
   while (!exiter.exit()) {
     camera.read(img, timestamp);
     if (exiter.exit()) break;
     const auto t_after_read = std::chrono::steady_clock::now();
+    // 视觉主循环实测帧率（帧间隔 EMA），供网页相机画面左上角显示；同时供 profile vis_dt 复用
+    const double vis_dt_s = (last_vis_tp.time_since_epoch().count() > 0)
+                              ? tools::delta_time(t_after_read, last_vis_tp)
+                              : 0.0;
+    if (vis_dt_s > 1e-4 && vis_dt_s < 0.5) {
+      const double fps = 1.0 / vis_dt_s;
+      vision_fps_ema = (vision_fps_ema <= 0.0) ? fps : (0.9 * vision_fps_ema + 0.1 * fps);
+    }
+    last_vis_tp = t_after_read;
     auto q = camera.gimbal_quaternion();
 
     solver.set_R_gimbal2world(q);
@@ -889,7 +907,18 @@ int main(int argc, char * argv[])
     Eigen::Vector3d gimbal_ypr = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
     Eigen::Matrix3d R_muzzle2world = camera.muzzle_quaternion().toRotationMatrix();
     Eigen::Vector3d muzzle_ypr = tools::eulers(R_muzzle2world, 2, 1, 0);
-    Eigen::Vector3d muzzle_origin = solver.R_gimbal2world() * camera.muzzle_in_gimbal();
+    // 弹道闭环的虚拟弹丸出膛点：daedalus 生成弹丸时用 gimbal.rotation() * launch_offset.translation，
+    // 即含 pose_correction 25° 的云台旋转（实测与 solver.R_gimbal2world() * muzzle_in_gimbal 吻合到 0.1 mm，
+    // 与 R_muzzle2world * muzzle_in_gimbal 相差前向 4.5 cm / 垂直 1.7 cm）。MUZZLE_ORIGIN_ROT=muzzle 还原旧算法。
+    // 规划线程的 muzzle_origin 仍沿用 R_muzzle2world 基准，不随之改变。
+    Eigen::Vector3d muzzle_origin = R_muzzle2world * camera.muzzle_in_gimbal();
+    static const bool origin_by_muzzle = [] {
+      const char * e = std::getenv("MUZZLE_ORIGIN_ROT");
+      return e && std::string(e) == "muzzle";
+    }();
+    const Eigen::Vector3d corrector_origin =
+      origin_by_muzzle ? muzzle_origin
+                       : Eigen::Vector3d(q.toRotationMatrix() * camera.muzzle_in_gimbal());
 
     double gimbal_yaw_vel = 0.0;
     double gimbal_pitch_vel = 0.0;
@@ -909,23 +938,39 @@ int main(int argc, char * argv[])
     last_rate_ts_ns = camera.timestamp_ns();
 
     if (corrector) {
-      std::vector<PendingShot> due;
+      // 实机同源：每帧把当前 muzzle 姿态推入历史缓冲；launch_count 跳变时由 AimCorrector
+      // 按 fire_delay 回溯出膛瞬间姿态，不再用"发现跳变那一帧"的姿态冒充出膛姿态。
+      corrector->push_pose(img_sim_tp, R_muzzle2world, corrector_origin);
       {
-        std::lock_guard<std::mutex> lk(pending_shots_mtx);
-        for (auto it = pending_shots.begin(); it != pending_shots.end();) {
-          if (img_sim_tp >= it->t_fire) {
-            due.push_back(*it);
-            it = pending_shots.erase(it);
-          } else {
-            ++it;
-          }
-        }
-      }
-      for (const auto & ps : due) {
-        // 用真实出膛时刻的炮口姿态与出膛坐标生成虚拟弹丸
-        corrector->add_shot(ps.t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, ps.stop_range);
+        Eigen::Vector3d dbg_odom = camera.gimbal_in_world();
+        camera.client().peek_odom_pos(dbg_odom);
+        corrector->set_debug_frame(camera.frame_seq(), dbg_odom);
       }
       corrector->update(img, img_sim_tp, solver);
+    }
+
+    // 诊断：PLATFORM_DBG=高度,边长,距离。把平台顶面角点按相机外参/内参投到图上存盘，
+    // 与渲染出的平台边缘比较，单独检验相机链路（与弹丸无关）。默认关闭。
+    static const char * plat_dbg = std::getenv("PLATFORM_DBG");
+    static int plat_dbg_n = 0;
+    if (plat_dbg && ++plat_dbg_n == 300) {
+      double ph = 0, ps = 0, pd = 0;
+      std::sscanf(plat_dbg, "%lf,%lf,%lf", &ph, &ps, &pd);
+      Eigen::Vector3d odom = camera.gimbal_in_world();
+      camera.client().peek_odom_pos(odom);
+      cv::Mat dbg = img.clone();
+      const double xn = pd - ps / 2, xf = pd + ps / 2, h2 = ps / 2;
+      const Eigen::Vector3d pts[4] = {
+        {xn, h2, ph}, {xn, -h2, ph}, {xf, h2, ph}, {xf, -h2, ph}};
+      tools::logger()->info("[PlatDbg] odom=({:.3f},{:.3f},{:.3f})", odom.x(), odom.y(), odom.z());
+      for (const auto & pw : pts) {
+        cv::Point2f px;
+        if (solver.world2pixel(pw - odom, px)) {
+          cv::drawMarker(dbg, px, {255, 0, 255}, cv::MARKER_CROSS, 30, 1);
+          tools::logger()->info("[PlatDbg] ({:.2f},{:.2f},{:.2f}) -> px=({:.1f},{:.1f})", pw.x(), pw.y(), pw.z(), px.x, px.y);
+        }
+      }
+      cv::imwrite("/tmp/opencode/plat_dbg.png", dbg);
     }
 
     const auto t_det0 = std::chrono::steady_clock::now();
@@ -934,17 +979,42 @@ int main(int argc, char * argv[])
     const cv::Rect focus_roi = tracker.focus_roi(img.size(), timestamp, self_vel);
     auto armors = detector.detect(img, focus_roi);
     const auto t_det1 = std::chrono::steady_clock::now();
+    // KI-005 诊断：EKF_DUMP=路径 时缓存前 500 帧 tracker 输入输出，第 500 帧一次性写盘（避免逐帧 IO 扰动时序）
+    static const char * ekf_dump_path = std::getenv("EKF_DUMP");
+    static std::ostringstream ekf_dump_buf;
+    static int ekf_dump_n = 0;
+    static const auto ekf_dump_t0 = timestamp;
+    const bool ekf_dumping = ekf_dump_path && ekf_dump_n < 500;
+    if (ekf_dumping) {
+      ekf_dump_buf << "F," << std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp - ekf_dump_t0).count()
+                   << "," << q.w() << "," << q.x() << "," << q.y() << "," << q.z() << "," << self_vel.x()
+                   << "," << self_vel.y() << "," << self_vel.z() << "," << armors.size() << "\n";
+      for (const auto & a : armors) {
+        ekf_dump_buf << "A," << a.color << "," << a.name << "," << a.type << "," << a.priority << ","
+                     << a.confidence << "," << a.class_id;
+        for (const auto & pt : a.points) ekf_dump_buf << "," << pt.x << "," << pt.y;
+        ekf_dump_buf << "\n";
+      }
+    }
     auto targets = tracker.track(armors, timestamp, true, self_vel);
+    if (ekf_dumping) {
+      if (targets.empty()) {
+        ekf_dump_buf << "T,0\n";
+      } else {
+        const auto x = targets.front().ekf_x();
+        ekf_dump_buf << "T,1";
+        for (int i = 0; i < x.size(); ++i) ekf_dump_buf << "," << x[i];
+        ekf_dump_buf << "\n";
+      }
+      if (++ekf_dump_n == 500) std::ofstream(ekf_dump_path) << ekf_dump_buf.str();
+    }
     const auto t_trk1 = std::chrono::steady_clock::now();
 
     if (enable_profile) {
       using Ms = std::chrono::duration<double, std::milli>;
       const auto rt = camera.last_read_timing();
       std::lock_guard<std::mutex> lk(prof.mtx);
-      if (last_vis_tp.time_since_epoch().count() > 0) {
-        prof.vis_dt_ms.push_back(Ms(t_after_read - last_vis_tp).count());
-      }
-      last_vis_tp = t_after_read;
+      if (vis_dt_s > 1e-4) prof.vis_dt_ms.push_back(vis_dt_s * 1000.0);
       prof.pace_ms.push_back(rt.pace_ms);
       prof.wait_ms.push_back(rt.wait_ms);
       prof.recv_ms.push_back(rt.recv_ms);
@@ -975,6 +1045,7 @@ int main(int argc, char * argv[])
     tools::ViewerFrame view;
     if (need_view) {
       view.stamp_ns = camera.timestamp_ns();
+      view.vision_fps = vision_fps_ema;
       view.gimbal_yaw = gimbal_ypr[0];
       view.gimbal_pitch = gimbal_ypr[1];
       view.muzzle_yaw = muzzle_ypr[0];
@@ -1057,12 +1128,14 @@ int main(int argc, char * argv[])
     command.shoot = shooter.shoot(command, aimer, targets, muzzle_ypr);
 
     double distance = 0;
+    double target_front = 0;
     double target_bearing = 0;
     std::vector<tools::SimArmorPlate> sim_plates;
     if (!targets.empty()) {
       const auto & target = targets.front();
       auto state = target.ekf_x();
       distance = std::hypot(state[0], state[2]);
+      target_front = distance - state[8];
       target_bearing = std::atan2(state[2], state[0]) * 180 / M_PI;
       const bool is_big = (target.armor_type == auto_aim::ArmorType::big);
       const double plate_w = is_big ? 0.230 : 0.135;
@@ -1125,11 +1198,13 @@ int main(int argc, char * argv[])
     const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
 
     if (corrector && sim_new_shots > 0) {
-      const auto t_fire = img_sim_tp + std::chrono::microseconds(
-                                         static_cast<int64_t>(corrector->fire_delay() * 1e6));
-      const double stop_r = (distance > 0.8) ? std::max(0.6, distance - 0.15) : 25.0;
-      corrector->add_shot(t_fire, R_muzzle2world, bullet_speed, air_k, muzzle_origin, stop_r);
-      last_corr_shot = img_sim_tp;
+      // 实机同源：发射反馈时刻用 runtime_state 发射帧时间戳 sim_rt.timestamp_ns（与出膛姿态同帧），
+      // 姿态由 AimCorrector 按 fire_delay 回溯历史；不用当前帧 img_sim_tp（可能比发射帧晚）
+      const auto t_feedback = sim_tp(sim_rt.timestamp_ns);
+      const double stop_r = (distance > 0.8) ? std::max(0.6, target_front - 0.30) : 25.0;
+      for (int i = 0; i < sim_new_shots; ++i)
+        corrector->add_shot(t_feedback, bullet_speed, air_k, stop_r);
+      last_corr_shot = t_feedback;
     }
 
     const bool active_control = command.control && sim_following;

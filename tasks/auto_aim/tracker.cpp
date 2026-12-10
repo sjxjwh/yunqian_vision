@@ -283,10 +283,12 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   else {
     // 后两维是装甲环 roll/pitch。初始方差约 12°，允许斜面，但不会被单帧法向拉飞。
     // 1 号英雄的装甲环比步兵大，初值用 0.25 m，仍由观测在线修正，不写入四块板各自半径。
-    // r/l/h 按制作规范 S121/S124 给合理先验方差（std 约 0.10/0.10/0.07 m），
+    // r/l/h 按制作规范 S121/S124 给合理先验方差（std 约 0.03/0.10/0.07 m），
     // 避免单板 UVL 观测把深度残差对半灌进 r/l 导致首帧即 r<0 发散。
+    // KI-005：只看到单板时 r 与 w 不可分（仅 w*r 可观测），r 先验过宽会锁进 r≈0.11、w≈16 的错解。
+    // r 的 std 取 0.03 m，规则内步兵/重装（r 约 0.12~0.35 m）实测均能收敛。
     const double radius = armor.name == ArmorName::one ? 0.25 : 0.2;
-    Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 25, 0.01, 0.01, 0.005, 0.04, 0.04}};
+    Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 25, 0.0009, 0.01, 0.005, 0.04, 0.04}};
     target_ = Target(armor, t, radius, 4, P0_dig);
   }
 
