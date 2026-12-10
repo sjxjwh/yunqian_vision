@@ -190,7 +190,7 @@ cmake --build build --target real_gimbal_sysid -j$(nproc)
    - `fire_margin`：受击装甲板有效几何张角系数（默认 `0.70`，实车首测建议 `0.70–0.75` 保底命中率；跟随稳态后可放宽至 `0.85` 拉高开火占空比，仿真小陀螺实测 `fire_duty=73.7%+`、`sim_hit=96.2%`）；
    - `max_fire_angle`：3D 弹道相对装甲板法向的最大允许入射角（推荐 `55°`；大于 `60°` 时单目测距深度误差会被 `tan(θ)` 明显放大，容易导致边缘擦边脱靶）。
 3. **实弹零偏微调**：
-   - 通过 `WebViewer` / `RuntimeParams` 在线微调 `planner.yaw_offset` / `planner.pitch_offset`（`Planner` 会按机身 `roll` 自动将零偏旋转到世界系），或启用 `AimCorrector` 视觉弹道闭环自动估计偏置，确认稳定后回写 YAML。
+   - 通过 `WebViewer` / `RuntimeParams` 在线微调 `planner.yaw_offset` / `planner.pitch_offset`（`Planner` 会按机身 `roll` 自动将零偏旋转到世界系），或在基础功能（跟随、辨识、开火窗口、手动零偏）调完之后，用 `--corrector` 启用 `AimCorrector` 视觉弹道闭环估计偏置（只估计，不自动写入；先读 §5.1 的排查流程与未验证项），确认稳定后回写 YAML。
 4. **跑打（底盘速度 + `roll` 倾角）实机部署清单**：
    - **`roll` 倾角融合（已就绪）**：`io::Gimbal` 已实时从 IMU 四元数提取 `state.roll` 并喂入 `standard_mpc` 的 `SelfMotion`；**上坡/侧倾部署前**务必先确认静止平放时 `roll ≈ 0°`（排查 `R_gimbal2imu`），再将车倾斜约 `10°–15°` 核对 `roll` 符号是否符合右手系（绕枪口 `+X` 顺时针右倾为正）。
    - **底盘速度 `self_vel` 接入（待电控协议扩展）**：当前 `io::GimbalState` 已预留世界系速度 `vx / vy / vz`（默认 `0`，不破坏现有 43 B 串口帧）；后续与电控按 [`docs/gimbal_serial_protocol.md`](gimbal_serial_protocol.md) §6 接入底盘速度后，需按以下 3 步实车验收：
