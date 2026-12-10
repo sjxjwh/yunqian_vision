@@ -87,7 +87,7 @@
 - 修正出膛点后 `ep` 的每发中位数与目标距离有关（近距样本占比不同），做距离对比要按逐样本 `range` 分桶，不要直接比较不同目标距离的每发中位数。
 - `configs/sim.yaml` 的 `fire_delay` 保持 `0.0`。实机的发射反馈延迟必须单独标定，不能照搬仿真结论。
 
-**新增诊断（默认关闭，仿真器在 `.sim/daedalus`，gitignored）**：
+**新增诊断（默认关闭，仿真器源码在 `.sim/daedalus`，已随仓库入库）**：
 - `AIM_CORR_DUMP` 追加列 `frame_seq,det_u,det_v,sim_u,sim_v,Px,Py,Pz`；`DAEDALUS_BULLET_DUMP=路径` 逐帧导出弹丸世界坐标与物理时钟（`frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`），并在 daedalus 日志写 `[BulletSpawn] id fixed_elapsed wall_ns`。
 - `DAEDALUS_ENEMY_PLATFORM_H/SIZE`（平台，橙色）；`PLATFORM_DBG=高度,边长,距离`（平台角点投影存 `/tmp/opencode/plat_dbg.png`）；`MUZZLE_DBG=1`（打印出膛点候选）。
 
@@ -221,7 +221,7 @@ curl "http://127.0.0.1:8090/api/corrector/auto?v=1"      # 开/关自动闭环
 #   fire_delay: 0.0          # 仿真即时出膛
 #   corrector_pose_history_s # 姿态历史保留时长（默认 2.0，需 > max_flight + fire_delay）
 
-# 仿真器配置（.sim/run/config.toml，gitignored）
+# 仿真器配置（.sim/run/config.toml，已入库）
 #   present_mode = "mailbox" # 解锁帧率（immediate 本机不支持回退 Fifo）
 ```
 

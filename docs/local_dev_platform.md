@@ -166,7 +166,7 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 - `MUZZLE_ORIGIN_ROT=muzzle`：AimCorrector 虚拟弹丸出膛点还原为旧算法；默认用含 25° `pose_correction` 的云台旋转（与 daedalus 实测出膛点吻合到 0.1 mm，见 `ballistic_closed_loop_status.md` §0.6）。
 - `AIM_CORR_DUMP` 现有列：`id,t_flight,range,ey_deg,ep_deg,frame_seq,det_u,det_v,sim_u,sim_v,Px,Py,Pz`（`Px..Pz` 为 ROS 绝对坐标，可与 `DAEDALUS_BULLET_DUMP` 按 `frame_seq` 对齐）。
 
-> **仿真器源码不在 git 里**：`.sim/` 被 `.gitignore` 忽略，`.sim/daedalus` 的改动（平台、弹丸转储、发射计数发布顺序）换机器需按 §11.3 重做。同一工作区切换分支时仿真器是共用的。
+> 仿真器源码已入库（`.sim/daedalus/`，含平台、弹丸转储、发射计数发布顺序修复），模型资源 `.sim/run/assets/` 与构建产物 `.rust/` 不入库，见 §11.5。
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
