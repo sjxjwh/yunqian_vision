@@ -84,6 +84,10 @@ use_fire_mlp: true
 gun_sigma_yaw_deg: 0.20
 gun_sigma_pitch_deg: 0.20
 fire_delay_jitter_s: 0.005
+# 开火决策到弹丸真正出膛的确定性延迟 (s)：判据按出膛时刻评估目标位置（小陀螺切向 ~1.5 m/s，10 ms ≈ 1.6 cm ≈ 0.24 板半宽）。
+# 仿真 3 m 小陀螺扫描：0 -> 命中 88.7% / 9.04 命中/s；0.015 -> 95.9% / 9.90；0.025 -> 98.6% / 9.29（落点偏移过零）；>=0.035 开火窗口过窄。
+# 不设置或 0 保持旧行为；实机需单独标定（串口 + 下位机发弹延迟），不要直接照搬。
+fire_latency_s: 0.025
 # 单块装甲板防吞弹建议射频区间 (Hz)：2027 17mm 最小检测间隔 50ms (20Hz)，工程保守 10Hz 防吞弹；换板或强制爆发时直接给上限
 min_fire_rate_hz: 6.0
 max_fire_rate_hz: 10.0
@@ -142,7 +146,9 @@ bullet_h_hi: 72
 bullet_s_min: 50
 bullet_v_min: 180
 corrector_min_range: 0.6
-corrector_gate_px: 70
+# 配对门限：真实配对的检测-虚拟投影距离中位数约 9 px，>12 px 的配对几乎都是别发弹丸的亮点（2026-12-10 实测，见
+# docs/ballistic_closed_loop_status.md §0.7）；原 70 会把 5 m 的 ey 标准差抬到 0.10°。实机弹丸更小更模糊，需单独标定。
+corrector_gate_px: 15
 corrector_min_samples: 2
 
 #####-----真实相机复现模型（默认关闭，不改只读仿真器）-----#####

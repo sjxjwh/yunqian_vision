@@ -19,6 +19,7 @@
 #include <Eigen/Dense>
 #include <chrono>
 #include <deque>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -113,6 +114,14 @@ public:
   /// 把建议值同步写进已注册的 aimer / planner yaw_offset & pitch_offset；样本不够返回 false
   bool apply_suggestion(std::string & msg);
 
+  /// 诊断用（默认不影响行为）：当前帧编号与云台世界位置，仅写入 AIM_CORR_DUMP 的附加列
+  void set_debug_frame(uint64_t seq, const Eigen::Vector3d & odom)
+  {
+    std::lock_guard<std::mutex> lk(mtx_);
+    dbg_seq_ = seq;
+    dbg_odom_ = odom;
+  }
+
   double fire_delay() const { return fire_delay_; }
   double muzzle_z_offset() const { return muzzle_z_offset_; }
   bool active() const;
@@ -125,6 +134,7 @@ private:
     double yaw, pitch, v0, k;
     Eigen::Vector3d p0{0.0, 0.0, 0.0};
     double stop_range = 25.0;
+    double wy = 0, wp = 0;  // rad/s，出膛时刻云台 yaw/pitch 角速度（诊断用，来自姿态历史）
     std::vector<Eigen::Vector2d> errs;  // rad: (yaw, pitch)
     std::vector<cv::Point2f> obs_px;
     double max_range = 0;
@@ -139,6 +149,7 @@ private:
     double ey, ep;  // deg，观测 - 模型
     int n;
     double range;
+    double wy = 0, wp = 0;  // rad/s，出膛时刻云台角速度（诊断用）
   };
 
   struct PoseSample
@@ -154,6 +165,11 @@ private:
   };
 
   mutable std::mutex mtx_;
+  std::string crop_dir_;  // AIM_CORR_CROPS=目录：存配对弹丸的放大裁剪图（诊断用，默认关闭）
+  int crops_saved_ = 0;
+  uint64_t dbg_seq_ = 0;
+  Eigen::Vector3d dbg_odom_ = Eigen::Vector3d::Zero();
+  std::ofstream dump_;  // AIM_CORR_DUMP=路径：逐样本导出（t_flight,range,ey,ep），默认关闭
   BulletDetector det_;
   std::deque<Shot> shots_;
   std::deque<Result> results_;
@@ -168,6 +184,7 @@ private:
 
   // 参数
   double fire_delay_ = 0;       // s，发射反馈时刻 → 弹丸出膛
+  double fire_pose_offset_ = 0; // s，出膛姿态取样时刻相对 t_fire 的偏移；只移姿态，不移虚拟弹丸出膛时间
   double muzzle_z_offset_ = 0;  // m，炮口相对云台原点的高度差
   double gate_px_ = 80;         // 配对门限（像素，全分辨率）
   double min_range_ = 0.8;      // m，太近的样本视差大，不用
@@ -187,6 +204,8 @@ private:
   /// 在姿态历史中插值 t_query 时刻的出膛姿态；历史不足返回 false（需已持有 mtx_）
   bool sample_pose(
     Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out) const;
+  /// 姿态历史中 t_query 处的云台 yaw/pitch 角速度（相邻两帧差分，需已持有 mtx_）
+  void gimbal_rate(Clock::time_point t_query, double & wy, double & wp) const;
   /// 生成虚拟弹丸并入队（需已持有 mtx_）
   void add_shot_locked(
     Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
