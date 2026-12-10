@@ -7,8 +7,12 @@
 
 #include <nlohmann/json.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -160,14 +164,18 @@ struct WebViewer::Impl
   std::atomic<bool> stop{false};
 
   std::mutex mutex;
+  std::condition_variable image_cv;
   std::deque<std::pair<uint64_t, std::string>> state_queue;
   cv::Mat latest_bgr;
   uint64_t generation = 0;
   uint64_t image_generation = 0;
+  uint64_t taken_image_generation = 0;  // 已被某个编码线程取走的最新图像代号
 
   std::mutex jpeg_mutex;
   std::string latest_jpeg_frame;
   uint64_t jpeg_generation = 0;
+  int jpeg_width = 720;  // 推流前缩到该宽度（0 不缩）；叠加层坐标仍按原图，前端用 img_w/img_h 还原
+  uint64_t published_image_generation = 0;  // 已发布 JPEG 对应的图像代号，防止并行编码乱序回退
 
   struct Client
   {
@@ -317,8 +325,13 @@ void WebViewer::publish(const cv::Mat & bgr, const ViewerFrame & frame)
   if (!bgr.empty()) {
     impl_->latest_bgr = bgr.clone();
     impl_->image_generation++;
+    impl_->image_cv.notify_one();
   }
   state["img_id"] = static_cast<uint32_t>(impl_->image_generation);
+  if (!impl_->latest_bgr.empty()) {
+    state["img_w"] = impl_->latest_bgr.cols;
+    state["img_h"] = impl_->latest_bgr.rows;
+  }
   impl_->generation++;
   impl_->state_queue.emplace_back(impl_->generation, state.dump());
   if (impl_->state_queue.size() > 16) impl_->state_queue.pop_front();
@@ -326,7 +339,11 @@ void WebViewer::publish(const cv::Mat & bgr, const ViewerFrame & frame)
 
 void WebViewer::Impl::accept_loop()
 {
-  std::thread jpeg_encoder([this] { jpeg_loop(); });
+  int jpeg_threads = 4;
+  if (const char * env = std::getenv("WEB_VIEWER_JPEG_THREADS")) jpeg_threads = std::clamp(std::atoi(env), 1, 8);
+  if (const char * env = std::getenv("WEB_VIEWER_JPEG_WIDTH")) jpeg_width = std::max(0, std::atoi(env));
+  std::vector<std::thread> jpeg_encoders;
+  for (int i = 0; i < jpeg_threads; ++i) jpeg_encoders.emplace_back([this] { jpeg_loop(); });
   std::thread pusher([this] { push_loop(); });
   while (!stop) {
     auto fd = ::accept(listen_fd, nullptr, nullptr);
@@ -334,7 +351,7 @@ void WebViewer::Impl::accept_loop()
     std::thread(&Impl::handle, this, fd).detach();
   }
   pusher.join();
-  jpeg_encoder.join();
+  for (auto & t : jpeg_encoders) t.join();
 }
 
 void WebViewer::Impl::serve_file(int fd, const std::string & path)
@@ -437,37 +454,46 @@ void WebViewer::Impl::handle(int fd)
 
 void WebViewer::Impl::jpeg_loop()
 {
-  uint64_t last_encoded_img_gen = 0;
-  auto next_tick = std::chrono::steady_clock::now();
+  // 多个编码线程并行：1440x1080 单帧编码约 18 ms，单线程上限约 53 FPS。
+  // 收到新图立即编码（不再按固定 16 ms 定时），线程数由 WEB_VIEWER_JPEG_THREADS 调整。
   while (!stop) {
-    next_tick += std::chrono::milliseconds(16);  // ~60 FPS 绝对周期，避免 encode 耗时叠加掉帧
-    const auto now = std::chrono::steady_clock::now();
-    if (next_tick < now) next_tick = now;
-    std::this_thread::sleep_until(next_tick);
-    if (client_count.load(std::memory_order_relaxed) == 0) continue;
-
     cv::Mat bgr_to_encode;
-    uint32_t encoded_img_id = 0;
+    uint64_t gen = 0;
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      if (!latest_bgr.empty() && image_generation != last_encoded_img_gen) {
-        bgr_to_encode = latest_bgr;
-        last_encoded_img_gen = image_generation;
-        encoded_img_id = static_cast<uint32_t>(image_generation);
+      std::unique_lock<std::mutex> lock(mutex);
+      image_cv.wait_for(lock, std::chrono::milliseconds(50), [this] {
+        return stop || (client_count.load(std::memory_order_relaxed) > 0 && !latest_bgr.empty() &&
+                        image_generation != taken_image_generation);
+      });
+      if (stop) return;
+      if (client_count.load(std::memory_order_relaxed) == 0 || latest_bgr.empty() ||
+          image_generation == taken_image_generation) {
+        continue;
       }
+      bgr_to_encode = latest_bgr;
+      gen = image_generation;
+      taken_image_generation = gen;
     }
-    if (bgr_to_encode.empty()) continue;
 
+    if (jpeg_width > 0 && bgr_to_encode.cols > jpeg_width) {
+      const int h = std::max(1, bgr_to_encode.rows * jpeg_width / bgr_to_encode.cols);
+      cv::Mat small;
+      cv::resize(bgr_to_encode, small, cv::Size(jpeg_width, h), 0, 0, cv::INTER_AREA);
+      bgr_to_encode = std::move(small);
+    }
     std::vector<uint8_t> jpeg;
     cv::imencode(".jpg", bgr_to_encode, jpeg, {cv::IMWRITE_JPEG_QUALITY, 55});
     if (jpeg.empty()) continue;
 
+    const uint32_t encoded_img_id = static_cast<uint32_t>(gen);
     std::string payload;
     payload.resize(4 + jpeg.size());
     std::memcpy(payload.data(), &encoded_img_id, 4);
     std::memcpy(payload.data() + 4, jpeg.data(), jpeg.size());
     auto frame = ws_frame(0x2, payload);
     std::lock_guard<std::mutex> lock(jpeg_mutex);
+    if (gen <= published_image_generation) continue;  // 更新的帧已先完成，丢弃旧帧
+    published_image_generation = gen;
     latest_jpeg_frame = std::move(frame);
     jpeg_generation++;
   }
