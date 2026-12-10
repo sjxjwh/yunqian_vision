@@ -141,7 +141,7 @@
 - `tasks/auto_aim/aim_corrector.{hpp,cpp}`：核心（检测 `BulletDetector` + 闭环 `AimCorrector`）。
 - `tools/trajectory.{hpp,cpp}`：弹道模型（2D `Trajectory`/`ballistic_point`，3D 跑打 `Trajectory3D`/`ballistic_point_3d`，二次空气阻力 RK4）。
 - `src/sim_standard.cpp`：仿真接入（planner 100Hz 线程 + 视觉主循环）。
-- `src/standard_mpc.cpp`：**实机接入（尚未接 AimCorrector，见 §5）**。
+- `src/standard_mpc.cpp`：实机接入（`--corrector` 可选启用，默认关闭，见 §5 第 5 项）。
 
 ## 2. 已修复问题（本轮，全部验证）
 
@@ -201,7 +201,7 @@
 2. **（已大幅缩小，见 §0.6）静止靶 `ep ≈ -0.2°`**：由出膛点旋转基准错误与发射时刻错误叠加抵消造成，修正后 2~5 m 为 `+0.02°~+0.07°`。残余常数（约 1~2 px）和 `ey ≈ +0.018°` 未查，收益有限。
 3. **验证闭环**：只验证了“估计稳定”，没有开 `auto_apply`、把 `-ep` 写回 offset 看残差是否收敛到 0，也没有在小陀螺下做这一步。
 4. **（已处理，见 §0.7）弹开/前一发弹丸污染**：`stop_r` 改为 `target_front - 0.30`，`corrector_gate_px` 70→15。剩余待办：检测半径一致性检查（拒绝与预期弹丸半径相差过大的斑块）；`corrector_gate_px` 与 `stop_r` 余量在实机需单独标定，实机经验见 [`real_robot_tuning_guide.md`](real_robot_tuning_guide.md) §5.1。
-5. **standard_mpc 实机接入 AimCorrector（实机同源最后一块）**：`io::Gimbal` 已有姿态历史 + SLERP + `bullet_count`。接入模式与仿真一致——每帧 `push_pose`、`bullet_count` 跳变时 `add_shot(t_feedback,...)`，实机 `fire_delay` 标定为拨弹机械延迟，`fire_pose_offset` 标定为指令到枪口实际姿态的延迟。**会改变实机行为，需实机在场。** 参考 sim_standard.cpp 的接法。
+5. **（已可选接入，实机待验证）standard_mpc 接入 AimCorrector**：`--corrector`（默认关闭，`run_standard.sh --corrector`）。串口 1 kHz 回调 `push_pose` + `bullet_count` 跳变 `add_shot`，主循环每帧 `update`，只估计不写零偏。`io::Gimbal::set_sample_callback` 改为可叠加，`--sync-record` 可同时用。详见 [`real_robot_tuning_guide.md`](real_robot_tuning_guide.md) §5.1。**剩余**：上车确认 `q` 是否等价于 `R_gimbal2world`、`bullet_count` 与出膛的先后、`fire_delay`/`fire_pose_offset`/`corrector_gate_px` 标定；`muzzle_z_offset` 实测；开 `auto_apply` 做残差收敛验证。
 6. **视觉帧率（P1）**：降 SimCameraModel 退化质量或恢复 detect 传统精修开销评估。
 
 ## 6. 常用操作速查

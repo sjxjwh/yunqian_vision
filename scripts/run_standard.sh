@@ -17,6 +17,7 @@ ENABLE_WEB=1
 WEB_SET=0
 FORCE_AIM=0
 ENABLE_RECORD=0
+ENABLE_CORRECTOR=0
 PORT="8090"
 EXTRA_ARGS=()
 
@@ -33,6 +34,8 @@ usage() {
   -p, --port PORT     WebViewer 端口（默认: 8090）
   --record            开启视频录制
   --force-aim         忽略电控 mode，强制进入自瞄（仅排障使用，注意安全！）
+  --corrector         启用视觉弹道闭环 AimCorrector（默认关闭；只估计与显示，不自动写零偏；
+                      需要实弹，--debug 下无发射数据；请先调完基础跟随再用）
   -h, --help          显示帮助
 EOF
 }
@@ -47,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     -p|--port) PORT="$2"; shift 2 ;;
     --record) ENABLE_RECORD=1; shift ;;
     --force-aim) FORCE_AIM=1; shift ;;
+    --corrector) ENABLE_CORRECTOR=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
   esac
@@ -73,6 +77,9 @@ fi
 if [[ "${FORCE_AIM}" -eq 1 ]]; then
   ARGS+=(--force-aim)
 fi
+if [[ "${ENABLE_CORRECTOR}" -eq 1 ]]; then
+  ARGS+=(--corrector)
+fi
 
 LOCAL_IP="$(detect_local_ip)"
 echo "========================================================"
@@ -85,6 +92,13 @@ else
 fi
 if [[ "${FORCE_AIM}" -eq 1 ]]; then
   echo "  模式覆盖  : [警告] 已启用 --force-aim（上电立即跟随）"
+fi
+if [[ "${ENABLE_CORRECTOR}" -eq 1 ]]; then
+  if [[ "${LIVE_MODE}" -eq 0 ]]; then
+    echo "  弹道闭环  : [提示] 已启用 --corrector，但 --debug 禁止发弹，不会有发射数据；实弹请加 --live"
+  else
+    echo "  弹道闭环  : AimCorrector 已启用（只估计不写零偏；fire_delay/corrector_gate_px 需标定）"
+  fi
 fi
 if [[ "${ENABLE_WEB}" -eq 1 ]]; then
   echo "  WebViewer : http://${LOCAL_IP}:${PORT}"

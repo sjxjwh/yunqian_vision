@@ -157,7 +157,7 @@ void Gimbal::send(
 void Gimbal::set_sample_callback(std::function<void(const tools::SyncImuSample &)> cb)
 {
   std::lock_guard<std::mutex> lock(callback_mtx_);
-  sample_callback_ = std::move(cb);
+  if (cb) sample_callbacks_.push_back(std::move(cb));
 }
 
 bool Gimbal::read(uint8_t * buffer, size_t size)
@@ -253,28 +253,28 @@ void Gimbal::read_thread()
       }
     }
 
-    std::function<void(const tools::SyncImuSample &)> cb;
+    // 回调很短（SyncRecorder 入队、AimCorrector 姿态入史），加锁就地遍历，避免读线程热路径上每个样本拷贝
+    // std::function 向量（1000 Hz）。set_sample_callback 只在启动时调用。
     {
-      std::lock_guard<std::mutex> lock(callback_mtx_);
-      cb = sample_callback_;
-    }
-    if (cb) {
-      tools::SyncImuSample s;
-      s.t = t;
-      s.mode = mode_raw;
-      s.q = q;
-      s.raw_q = raw_q;
-      s.yaw = state_snapshot.yaw;
-      s.yaw_vel = state_snapshot.yaw_vel;
-      s.pitch = state_snapshot.pitch;
-      s.pitch_vel = state_snapshot.pitch_vel;
-      s.roll = state_snapshot.roll;
-      s.bullet_speed = state_snapshot.bullet_speed;
-      s.bullet_count = state_snapshot.bullet_count;
-      s.vx = state_snapshot.vx;
-      s.vy = state_snapshot.vy;
-      s.vz = state_snapshot.vz;
-      cb(s);
+      std::lock_guard<std::mutex> cb_lock(callback_mtx_);
+      if (!sample_callbacks_.empty()) {
+        tools::SyncImuSample s;
+        s.t = t;
+        s.mode = mode_raw;
+        s.q = q;
+        s.raw_q = raw_q;
+        s.yaw = state_snapshot.yaw;
+        s.yaw_vel = state_snapshot.yaw_vel;
+        s.pitch = state_snapshot.pitch;
+        s.pitch_vel = state_snapshot.pitch_vel;
+        s.roll = state_snapshot.roll;
+        s.bullet_speed = state_snapshot.bullet_speed;
+        s.bullet_count = state_snapshot.bullet_count;
+        s.vx = state_snapshot.vx;
+        s.vy = state_snapshot.vy;
+        s.vz = state_snapshot.vz;
+        for (const auto & cb : sample_callbacks_) cb(s);
+      }
     }
   }
 

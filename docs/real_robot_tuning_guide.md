@@ -204,7 +204,23 @@ cmake --build build --target real_gimbal_sysid -j$(nproc)
 
 ### 5.1 弹道闭环（AimCorrector）调试经验（2026-12-10 仿真排查总结，实机接入前必读）
 
-> 来源：仿真里把静止靶 `ep≈-0.2°`、小陀螺 `ey` 与云台角速度强相关逐层拆开，最后定位到 **2 个系统性错误 + 2 类样本污染**。仿真的数值不能照搬实机，但**排查顺序与判据**可以。完整数据见 [`ballistic_closed_loop_status.md`](ballistic_closed_loop_status.md) §0.6~§0.7。实机目前 `standard_mpc` **尚未接入** AimCorrector，接入前先过下面这张清单。
+> 来源：仿真里把静止靶 `ep≈-0.2°`、小陀螺 `ey` 与云台角速度强相关逐层拆开，最后定位到 **2 个系统性错误 + 2 类样本污染**。仿真的数值不能照搬实机，但**排查顺序与判据**可以。完整数据见 [`ballistic_closed_loop_status.md`](ballistic_closed_loop_status.md) §0.6~§0.7。`standard_mpc` 已**可选接入** AimCorrector（`--corrector`，默认关闭，不带参数时行为与原来完全一致），接入方式见下。**建议顺序：先把基础功能调完（§1~§5 跟随、辨识、开火窗口、零偏），再启用弹道闭环**，否则 `ep`/`ey` 里混着跟随误差，无法归因。
+
+**启用与接入细节**
+- 启动：`./scripts/run_standard.sh --live --corrector`（`--debug` 下禁止发弹，没有发射数据，脚本会提示）；直接运行时加 `--corrector`。
+- 数据流（与仿真同源）：串口 1 kHz 姿态回调 → `push_pose(t, q)`；`bullet_count` 跳变 → `add_shot(t, 弹速, air_k, stop_range)`；视觉主循环每帧 `update`。结果经 WebViewer 的 `corrector_json` 查看。
+- **只估计、不写零偏**：`corrector.auto_apply` 默认 0，接入后不会改变任何控制输出。要用建议值时手动 `apply`，并先按下面第 5 节的流程确认。
+- `io::Gimbal::set_sample_callback` 已改为可叠加，`--sync-record` 与 `--corrector` 可同时使用。
+- 回调里的发射判定：`bullet_count` 用 `uint16` 差值（自然回绕），首个样本只记基准；差值 ≥ 20（串口重连/电控复位）或 `bullet_speed ≤ 5 m/s`（无效）时**忽略**，宁可少估，不用假弹速污染估计。
+- 图像时刻用 `t - camera_latency_ms`，与 `Gimbal::q(t)` 同一时间轴。
+- `stop_range = 中心距离 - r1 - 0.30 m`，由规划线程按当前目标更新；`muzzle_z_offset` 缺省 0（`standard3.yaml` 未配），出膛点只有垂直偏移，**需要实测枪口相对云台枢轴的位置**，见下第 2 节。
+
+**未在实机验证的项（接入后第一次上车必须逐项确认）**
+1. `s.q`（`Gimbal` 处理后的 gimbal→world）是否就是 AimCorrector 要的 `R_gimbal2world`（仿真里喂的是含 25° 修正的云台旋转，实机没有该修正，`R_gimbal2imu` 等外参必须已标好）。
+2. `bullet_count` 与实际出膛的先后关系和延迟（决定 `fire_delay` 的符号和量级，见下第 3 节）。
+3. `corrector_gate_px`（配置里缺省 `80`，仿真调到 `15`）与弹丸在实机图像上的大小，决定检测与配对。
+4. 本机无法编译 `standard_mpc` 的链接（缺 `libusb`），**此接入只在编译单元层面和回调逻辑上验证过**，需在 Orin NX / NUC 上 `./scripts/deploy_orin.sh --build` 后编译，并先用 `--debug --corrector` 跑一遍确认不影响帧率和跟随。
+
 
 **1. 先分清误差属于哪一类，再动参数**
 
