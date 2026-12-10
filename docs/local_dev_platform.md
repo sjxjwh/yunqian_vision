@@ -143,7 +143,7 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 
 ## 11. 仿真简单测试场景与坐标系约定（2026-12-10）
 
-用于脱离比赛地图、无人值守地自动测自瞄（命中率、跟随曲线、弹道闭环）。仿真器源码在 `.sim/daedalus/`（gitignored），下列改动只在本机，换机器需按本节重做。均由环境变量开启，不设置时行为与原来完全一致。
+用于脱离比赛地图、无人值守地自动测自瞄（命中率、跟随曲线、弹道闭环）。仿真器源码在 `.sim/daedalus/`，**2026-12-10 起随仓库入库**（见 §11.5）；下列改动均已在仓库里，不需要重做。均由环境变量开启，不设置时行为与原来完全一致（发射计数发布顺序的修复除外，它是无条件的）。
 
 ### 11.1 环境变量
 
@@ -200,14 +200,14 @@ DAEDALUS_SCENE=simple DAEDALUS_AUTO_SPIN=1 DAEDALUS_AUTO_AIM=1 DAEDALUS_GIMBAL_P
 - `InfantryGimbal.pitch` 只是数据，真正的姿态是云台节点的 `Transform.rotation`；自瞄 PID 启用后会每帧从 `Transform` 反推 pitch 覆盖数据，所以初始 pitch 必须同时写 `Transform`（`setup.rs` 已如此处理），只写 `InfantryGimbal.pitch` 无效。
 - 默认场景下炮口朝天，因此只给敌方车而不改初始 pitch 时，`检出装甲` 会一直是 0。
 
-### 11.3 本机改动清单（`.sim/daedalus/`，便于重做）
+### 11.3 仿真器相对上游的改动清单（`.sim/daedalus/`）
 
 - `src/scene.rs`：`simple_scene_enabled()`、`load_simple_map()`、`LoadedMap::spawn_simple_robots()`，并在 `initialize_scene` 里按 `DAEDALUS_SCENE` 分支；敌方车带 `SlapperInfantry` + `ActiveSlapper`，使 `U` 作用于它。
 - `src/systems/controller.rs`：新增启动系统 `apply_env_defaults`（读 `DAEDALUS_AUTO_SPIN` / `DAEDALUS_AUTO_AIM`）；`src/main.rs` 的 `Startup` 里注册。
 - `src/setup.rs`：`setup_vehicle` 读 `DAEDALUS_GIMBAL_PITCH`，写入 `InfantryGimbal` 与云台节点 `Transform`。
 - `src/scene.rs`（2026-12-10 追加）：`load_simple_map` 默认改用 400×400 m 浅灰平板（顶面 y=0，静态碰撞体），代替比赛地面模型。原因：比赛地面有坡和台阶，敌车在 5 m 左右会滑动、各距离高度不一致，不能做静止靶距离扫描。`DAEDALUS_FLAT_GROUND=0` 恢复原地面。平板的颜色可能影响地板误检（未验证）。
 - `src/scene.rs`（2026-12-10 晚追加）：`load_simple_map` 之后的 `spawn_simple_robots` 读 `DAEDALUS_ENEMY_PLATFORM_H` / `DAEDALUS_ENEMY_PLATFORM_SIZE`，在敌车下生成静态平台（`Cuboid`、`RigidBody::Static`、环境碰撞层、橙色材质，中心 `y = H/2`），敌车 `y` 改为 `1.0 + H`。`H<=0` 时行为不变。
-- `src/talos/plugin.rs`（**修复，不是诊断**）：`publish_talos_runtime_state_system` 增加 `.after(process_subscription)`。原先该系统只排在 `advance_talos_frame_stamp` 之后，发射在 `process_subscription` 里，可能先发布后发射，`launch_count` 晚一帧出现，视觉的 `t_feedback` 晚约 8.7 ms（见 `ballistic_closed_loop_status.md` §0.6）。换机器必须重做这一条，否则 `fire_delay` 要补 `-0.0087`。
+- `src/talos/plugin.rs`（**修复，不是诊断**）：`publish_talos_runtime_state_system` 增加 `.after(process_subscription)`。原先该系统只排在 `advance_talos_frame_stamp` 之后，发射在 `process_subscription` 里，可能先发布后发射，`launch_count` 晚一帧出现，视觉的 `t_feedback` 晚约 8.7 ms（见 `ballistic_closed_loop_status.md` §0.6）。这一条是无条件修复；若回退它，视觉的 `t_feedback` 会晚约 8.7 ms，小陀螺 `ey` 与云台角速度强相关（见 `ballistic_closed_loop_status.md` §0.6）。
 - `src/talos/ground_truth.rs`：新增 `dump_bullets_system`（`Last`，`.after(advance_talos_frame_stamp)`，由 `DAEDALUS_BULLET_DUMP=路径` 开启，逐帧写 `frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`），在 `talos/plugin.rs` 注册。
 - `src/systems/projectile.rs`：`projectile_launch` 增加 `Res<Time<Fixed>>`，设了 `DAEDALUS_BULLET_DUMP` 时在 `commands.spawn(...).id()` 之后写 `[BulletSpawn] id fixed_elapsed wall_ns` 日志。
 - 编译：`./scripts/build_daedalus.sh`（约 15 s）。
@@ -215,3 +215,16 @@ DAEDALUS_SCENE=simple DAEDALUS_AUTO_SPIN=1 DAEDALUS_AUTO_AIM=1 DAEDALUS_GIMBAL_P
 ### 11.4 已知的配置不一致（待你确认）
 
 `.sim/run/config.toml` 当前 `[projectile.aerodynamics] enabled = false`（仿真弹丸无空气阻力），但 `configs/sim.yaml` 的 `air_k` 已按有阻力改为 `0.0098`。两者需一致：要么 `enabled = true`，要么 `air_k: 0.0`。2026-12-10 平地静止靶 2~6 m 对照显示两种配置的 `ep` 最多差 `0.07°`（详见 `ballistic_closed_loop_status.md` §0.3），不是主要误差来源，但实机弹丸有阻力，`air_k` 应保留。
+
+### 11.5 仿真器入库范围与新机器搭建（2026-12-10）
+
+**已入库**：`.sim/daedalus/`（Bevy + Rust 源码、`crates/`、`third_party/`、`Cargo.lock`、`LICENSE`，约 4 MB）与 `.sim/run/config.toml`（仿真器运行配置，含 `present_mode`、`fixed_hz`、弹丸参数）。`.gitignore` 对 `.sim/` 用放行规则，只放行这两处。
+
+**未入库（需自行准备）**：
+- `.sim/run/assets/*.glb`（约 92 MB，车/地面/前哨站/能量机关等模型）：没有上游地址，来源不明，版权归属未确认，没有进 git。**新机器需要从现有机器拷贝** `.sim/run/assets/`，并保持 `.sim/daedalus/assets -> ../run/assets` 这个符号链接（已入库）。
+- `.rust/`（约 25 GB：rustup、cargo 缓存、`target/`）和 `.sys/`（本地 sysroot）：由 `scripts/build_daedalus.sh` 与 `scripts/_env.sh` 使用，见各脚本头部说明；新机器上用系统 Rust 工具链也可编译，需自行处理依赖。
+- `.sim/` 下的 `*.log`、`dump*`、`frame.*`、`gimbal_sysid.csv`、`tmp/`、`mnt/`：运行产物与临时文件。
+
+**许可证**：`.sim/daedalus` 带 AGPL-3.0（`.sim/daedalus/LICENSE`），源码内未发现版权声明，README 只提到与 [Blackjack200/talos](https://github.com/Blackjack200/talos) 通信，**上游仓库地址未知**。仓库对外公开时需保留该 `LICENSE`；之后若要合入上游更新，需先找到上游出处。
+
+**模型资源是否进 git LFS** 未定：单文件最大 29 MB，合计 92 MB；如要入库建议用 Git LFS，并先确认版权。

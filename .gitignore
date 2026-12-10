@@ -16,7 +16,15 @@ records_24/
 records_25/
 *.engine
 .rust/
-.sim/
+# 仿真器：源码（.sim/daedalus）与配置（.sim/run/config.toml）入库；
+# 模型资源、日志、临时文件、构建产物不入库（assets 获取方式见 docs/local_dev_platform.md §11.5）
+.sim/*
+!.sim/daedalus/
+!.sim/run/
+.sim/run/*
+!.sim/run/config.toml
+.sim/daedalus/target/
+.sim/daedalus/**/*.log
 .sys/
 __pycache__/
 *.pyc

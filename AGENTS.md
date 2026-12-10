@@ -30,7 +30,7 @@
 | Orin NX 适配参考 | `/home/scj/桌面/rm2027/27-wheel-leg-wbc` (`origin/vision`) | `93cb1b1` |
 | 自瞄算法参考 | `/home/scj/桌面/rm2027/opensource/awakening` (`WUST-RM/awakening`) | `7a0c4ba` |
 
-> 仿真运行环境与资源已内聚至本仓库 `.sim/run/` 与 `.rust/target/release/daedalus`（gitignored），不依赖外部上游仿真仓库。
+> 仿真器源码已入库（`.sim/daedalus/`、`.sim/run/config.toml`）；模型资源 `.sim/run/assets/` 与构建产物 `.rust/` 不入库（见 `docs/local_dev_platform.md` §11.5），不依赖外部上游仿真仓库。
 
 **2027 规则与协议 PDF**（可用 `pdftotext -layout` 检索）：
 - `/home/scj/桌面/rm2027/rule/UTF-8__RoboMaster 2027 机甲大师超级对抗赛比赛规则手册V1.0.0（20261015）.pdf`

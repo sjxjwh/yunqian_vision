@@ -1,0 +1,46 @@
+use bevy::prelude::*;
+use std::collections::HashSet;
+
+#[derive(Resource, Default, Reflect)]
+#[reflect(Resource)]
+pub struct ProjectileStatistics {
+    pub launch_count: u32,
+    pub accurate_count: u32,
+    pub resolved_count: u32,
+    #[reflect(ignore)]
+    resolved_entities: HashSet<Entity>,
+}
+
+impl ProjectileStatistics {
+    pub fn increase_launch(&mut self) {
+        self.launch_count += 1;
+    }
+
+    pub fn increase_accurate(&mut self) {
+        self.accurate_count += 1;
+    }
+
+    pub fn mark_resolved(&mut self, entity: Entity, hit: bool) -> bool {
+        if !self.resolved_entities.insert(entity) {
+            return false;
+        }
+        self.resolved_count += 1;
+        if hit {
+            self.accurate_count += 1;
+        }
+        true
+    }
+
+    pub fn on_projectile_despawn(&mut self, entity: Entity) {
+        if !self.resolved_entities.remove(&entity) {
+            self.resolved_count += 1;
+        }
+    }
+
+    pub fn accurate_pct(&self) -> f32 {
+        if self.resolved_count == 0 {
+            return 0.0;
+        }
+        (self.accurate_count as f32) / (self.resolved_count as f32)
+    }
+}
