@@ -40,6 +40,8 @@ private:
   bool use_uvl_ekf_ = true;
   bool use_focus_roi_ = true;
   bool use_adaptive_spin_q_ = true;
+  int adaptive_spin_mode_ = 1;
+  double spin_alpha_lookahead_gain_ = 0.0;
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

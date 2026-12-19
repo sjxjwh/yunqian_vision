@@ -320,6 +320,15 @@ void WebViewer::publish(const cv::Mat & bgr, const ViewerFrame & frame)
     {"corrector", corrector_val},
     {"vision_fps", frame.vision_fps},
   };
+  if (frame.has_gt_target) {
+    state["gt_center"] = {
+      frame.gt_target_center[0], frame.gt_target_center[1], frame.gt_target_center[2]};
+    nlohmann::json gt_armors_json = nlohmann::json::array();
+    for (const auto & ga : frame.gt_armors) {
+      gt_armors_json.push_back({ga[0], ga[1], ga[2], ga[3]});
+    }
+    state["gt_armors"] = gt_armors_json;
+  }
 
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!bgr.empty()) {

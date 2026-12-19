@@ -87,11 +87,31 @@ Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
 void Target::predict(std::chrono::steady_clock::time_point t, const Eigen::Vector3d & self_vel)
 {
   auto dt = tools::delta_time(t, t_);
-  predict(dt, self_vel);
+  predict_ekf(dt, self_vel);
   t_ = t;
 }
 
 void Target::predict(double dt, const Eigen::Vector3d & self_vel)
+{
+  const double w_before = ekf_.x[7];
+  predict_ekf(dt, self_vel);
+  // 仅在前瞻预测（如弹道飞行时间 dt > 0.03s）且检测到持续变速小陀螺时，
+  // 用均值回归角速度 (Singer/OU 模型) 替代瞬时极值 w 外推，避免波峰过冲/波谷滞后；
+  // 常规匀速旋转/平移目标因 w_var_ema_ < 5.0 使 gate 严格为 0，保证零回归。
+  if (
+    dt > 0.03 && alpha_lookahead_gain_ > 0.0 && adaptive_spin_mode_ >= 1 &&
+    name != ArmorName::outpost && update_count_ >= 20) {
+    const double gate = std::clamp((w_var_ema_ - 5.0) / 4.0, 0.0, 1.0);
+    if (gate > 0.0) {
+      const double beta = std::clamp(alpha_lookahead_gain_ * gate, 0.0, 0.85);
+      const double w_eff = w_before + beta * (w_mean_ema_ - w_before);
+      ekf_.x[6] = tools::limit_rad(ekf_.x[6] + (w_eff - w_before) * dt);
+      ekf_.x[7] = w_eff;
+    }
+  }
+}
+
+void Target::predict_ekf(double dt, const Eigen::Vector3d & self_vel)
 {
   // 状态转移矩阵
   // clang-format off
@@ -130,11 +150,11 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
       // 双门控：
       // 1) update_count_ >= 20 跳过冷启动收敛期，确保常规匀速/平移目标 gate 严格为 0（零回归）；
       // 2) 仅当旋转角速度出现持续变化 (w_var_ema_ > 4.5) 时才允许 NIS 辅助放大 v2；
-      // 3) 上限 360 (9x) 在 0.4~1.3Hz 变速段充分消除滞后，同时避免 1.8Hz 高频反相过冲。
+      // 3) 上限 200 (5x) 兼顾 0.4~1.3Hz 变速段响应与抑制 w 尖峰过冲及假平移耦合。
       const double alpha_excess = std::max(0.0, w_var_ema_ - 5.5);
       const double nis_excess = (w_var_ema_ > 4.5) ? std::max(0.0, nis_ratio_ema_ - 2.6) : 0.0;
       adaptive_gate = std::clamp(alpha_excess / 8.0 + nis_excess / 2.5, 0.0, 1.0);
-      v2 = 40.0 * (1.0 + 8.0 * adaptive_gate);
+      v2 = 40.0 * (1.0 + 4.0 * adaptive_gate);
     } else if (adaptive_spin_mode_ >= 2 && update_count_ >= 20) {
       // 残差投影分轴自适应 Q (IAE)：利用 dx = K*y 分别估计旋转与平动过程噪声，快升慢降，不污染几何常量；
       // 上限收紧至 v1<=32 (4x)、v2<=320 (8x)，避免 P 过度膨胀导致 Layer 2 P_phys 火控保守停火。
@@ -505,6 +525,7 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
     const double nis_ratio = std::clamp(ekf_.last_nis / std::max(1, z_dim), 0.0, 20.0);
     nis_ratio_ema_ = (update_count_ == 15) ? nis_ratio : (0.85 * nis_ratio_ema_ + 0.15 * nis_ratio);
     const double cur_w = ekf_.x[7];
+    w_mean_ema_ = has_prev_w_ ? (0.98 * w_mean_ema_ + 0.02 * cur_w) : cur_w;
     if (has_prev_w_) {
       const double raw_alpha = std::clamp((cur_w - prev_w_) / dt_eff, -50.0, 50.0);
       w_dot_ema_ = 0.80 * w_dot_ema_ + 0.20 * raw_alpha;

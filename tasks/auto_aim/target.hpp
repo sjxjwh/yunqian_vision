@@ -71,6 +71,7 @@ public:
   // 抗变速小陀螺自适应过程噪声（0=关闭，1=门控 Adaptive Q，2=残差投影分轴自适应 Q / IAE）
   void set_adaptive_spin_mode(int mode) { adaptive_spin_mode_ = mode; }
   int adaptive_spin_mode() const { return adaptive_spin_mode_; }
+  void set_alpha_lookahead_gain(double gain) { alpha_lookahead_gain_ = gain; }
 
 private:
   int armor_num_;
@@ -79,10 +80,12 @@ private:
 
   bool is_switch_, is_converged_;
   int adaptive_spin_mode_ = 0;
+  double alpha_lookahead_gain_ = 0.0;
   double prev_w_ = 0.0;
   bool has_prev_w_ = false;
   double w_dot_ema_ = 0.0;
   double w_var_ema_ = 0.0;
+  double w_mean_ema_ = 0.0;
   double nis_ratio_ema_ = 0.0;
   double nis_fast_ema_ = 0.0;
   double innov_w_ema_ = 0.0;
@@ -99,6 +102,7 @@ private:
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::Vector3d h_armor_ypr(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;
+  void predict_ekf(double dt, const Eigen::Vector3d & self_vel);
 
   // 装甲环平面：Rx(roll) * Ry(pitch)。roll/pitch 为 0 时退回原来的水平环。
   static Eigen::Matrix3d ring_rotation(double roll, double pitch);

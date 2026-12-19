@@ -741,8 +741,9 @@ int main(int argc, char * argv[])
           const bool has_gt = camera.client().peek_ground_truth(gt_robots);
           tools::SimMetricsSnapshot gsnap{};
           uint64_t gt_fired_sid = 0;
+          std::vector<tools::SimArmorPlate> gt_plates;
           if (has_gt) {
-            auto gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
+            gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
             gsnap = gt_metrics.update(
               t_sec, muzzle_ypr, active_control, plan.ref_yaw, plan.ref_pitch, active_fire,
               bullet_speed, gt_plates, muzzle_origin, self_vel, &gt_fired_sid,
@@ -828,6 +829,17 @@ int main(int argc, char * argv[])
             view.sim_hits = gsnap.hits;
             view.sim_resolved_shots = gsnap.resolved;
             view.sim_hit_rate = gsnap.hit_rate;
+          }
+          if (!gt_plates.empty()) {
+            view.has_gt_target = true;
+            Eigen::Vector3d gt_c = Eigen::Vector3d::Zero();
+            view.gt_armors.reserve(gt_plates.size());
+            for (const auto & gp : gt_plates) {
+              gt_c += gp.center;
+              view.gt_armors.push_back({gp.center.x(), gp.center.y(), gp.center.z(), gp.yaw});
+            }
+            gt_c /= static_cast<double>(gt_plates.size());
+            view.gt_target_center = {gt_c.x(), gt_c.y(), gt_c.z()};
           }
           view.bullets = msnap.bullets;
           view.hit_events.clear();
@@ -1223,6 +1235,17 @@ int main(int argc, char * argv[])
       gsnap = gt_metrics.update(
         t_sec, muzzle_ypr, active_control, command.yaw, command.pitch, active_fire, bullet_speed,
         gt_plates, muzzle_origin, self_vel, nullptr, has_sim_rt ? sim_new_shots : -1);
+      if (!gt_plates.empty()) {
+        view.has_gt_target = true;
+        Eigen::Vector3d gt_c = Eigen::Vector3d::Zero();
+        view.gt_armors.reserve(gt_plates.size());
+        for (const auto & gp : gt_plates) {
+          gt_c += gp.center;
+          view.gt_armors.push_back({gp.center.x(), gp.center.y(), gp.center.z(), gp.yaw});
+        }
+        gt_c /= static_cast<double>(gt_plates.size());
+        view.gt_target_center = {gt_c.x(), gt_c.y(), gt_c.z()};
+      }
     }
 
     view.command_yaw = command.yaw;

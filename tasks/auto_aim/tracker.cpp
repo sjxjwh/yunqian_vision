@@ -28,11 +28,16 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   use_focus_roi_ = yaml["use_focus_roi"] ? yaml["use_focus_roi"].as<bool>() : true;
   use_adaptive_spin_q_ =
     yaml["use_adaptive_spin_q"] ? yaml["use_adaptive_spin_q"].as<bool>() : true;
+  adaptive_spin_mode_ = yaml["adaptive_spin_mode"] ? yaml["adaptive_spin_mode"].as<int>()
+                                                   : (use_adaptive_spin_q_ ? 1 : 0);
+  spin_alpha_lookahead_gain_ =
+    yaml["spin_alpha_lookahead_gain"] ? yaml["spin_alpha_lookahead_gain"].as<double>() : 0.0;
   tools::logger()->info(
-    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: {}",
+    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: mode={} | 二阶前瞻增益: {:.2f}",
     use_uvl_ekf_ ? "UVL+Diff 图像重投影" : "YPDA PnP 位姿",
     use_focus_roi_ ? "开启" : "关闭",
-    use_adaptive_spin_q_ ? "开启" : "关闭");
+    adaptive_spin_mode_,
+    spin_alpha_lookahead_gain_);
 }
 
 cv::Rect Tracker::focus_roi(
@@ -292,7 +297,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     target_ = Target(armor, t, radius, 4, P0_dig);
   }
 
-  target_.set_adaptive_spin_mode(use_adaptive_spin_q_ ? 1 : 0);
+  target_.set_adaptive_spin_mode(adaptive_spin_mode_);
+  target_.set_alpha_lookahead_gain(spin_alpha_lookahead_gain_);
   return true;
 }
 

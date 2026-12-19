@@ -41,6 +41,8 @@ outpost_max_temp_lost_count: 150
 use_uvl_ekf: true
 use_focus_roi: true
 use_adaptive_spin_q: true  # 门控自适应角加速度过程噪声（常规目标零回归，0.4~1.8Hz 变速小陀螺自动放大 v2）
+adaptive_spin_mode: 1
+spin_alpha_lookahead_gain: 0.45
 
 #####-----aimer参数-----#####
 yaw_offset: 0

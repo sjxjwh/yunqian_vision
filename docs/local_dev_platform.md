@@ -159,6 +159,7 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 | `DAEDALUS_ENEMY_PLATFORM_H` | 敌方车下方的静态平台高度（m，顶面 y=该值，橙色），敌车放在平台上；用于验证误差是否与敌车高度有关。0.8 m 会挡住部分装甲板，建议 ≤0.6 | `0`（无平台） |
 | `DAEDALUS_ENEMY_PLATFORM_SIZE` | 平台边长（m） | `1.4` |
 | `DAEDALUS_BULLET_DUMP=路径` | 逐帧导出弹丸世界坐标（ROS 系）与物理时钟：`frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`；daedalus 日志同时写 `[BulletSpawn] id fixed_elapsed wall_ns`。与 `AIM_CORR_DUMP` 的 `frame_seq` 对齐可做弹丸真值对比 | 关 |
+| `DAEDALUS_ENEMY_STRAFE_AMP` / `_HZ` | 无人值守测试时让敌方车按正弦横向往复平移（`amp` 范围 `0~1`，`hz` 默认 `0.4`），可与 `DAEDALUS_AUTO_SPIN=1` 叠加 | `0.0`（关） |
 
 视觉侧（`sim_standard`）的诊断与推流开关：
 - `PLATFORM_DBG=高度,边长,距离`：第 300 帧把平台顶面角点经 `solver.world2pixel` 投影，存 `/tmp/opencode/plat_dbg.png`，用来单独检验相机外参/内参（与弹丸无关）。
