@@ -93,26 +93,126 @@ void Target::predict(std::chrono::steady_clock::time_point t, const Eigen::Vecto
 
 void Target::predict(double dt, const Eigen::Vector3d & self_vel)
 {
+  const double phi_before = ekf_.x[6];
   const double w_before = ekf_.x[7];
+  const Eigen::Vector2d p_before(ekf_.x[0], ekf_.x[2]);
+  const Eigen::Vector2d v_before(ekf_.x[1], ekf_.x[3]);
+  double base_dphi = w_before * dt;
   predict_ekf(dt, self_vel);
   // 仅在前瞻预测（如弹道飞行时间 dt > 0.03s）且检测到持续变速小陀螺时，
-  // 用均值回归角速度 (Singer/OU 模型) 替代瞬时极值 w 外推，避免波峰过冲/波谷滞后；
-  // 常规匀速旋转/平移目标因 w_var_ema_ < 5.0 使 gate 严格为 0，保证零回归。
+  // 对恒角速模型 (0) 与一阶均值回归 OU 模型 (1) 做矩匹配混合，并保留模型分歧协方差项。
   if (
     dt > 0.03 && alpha_lookahead_gain_ > 0.0 && adaptive_spin_mode_ >= 1 &&
     name != ArmorName::outpost && update_count_ >= 20) {
-    const double gate = std::clamp((w_var_ema_ - 5.0) / 4.0, 0.0, 1.0);
+    const double gate = std::clamp((w_var_ema_ - 4.5) / 4.0, 0.0, 1.0);
     if (gate > 0.0) {
-      const double beta = std::clamp(alpha_lookahead_gain_ * gate, 0.0, 0.85);
-      const double w_eff = w_before + beta * (w_mean_ema_ - w_before);
-      ekf_.x[6] = tools::limit_rad(ekf_.x[6] + (w_eff - w_before) * dt);
-      ekf_.x[7] = w_eff;
+      const Eigen::VectorXd x0_pred = ekf_.x;
+      const double kLambda = ou_lambda_;  // OU 回复率 (s^-1)
+      const double E = std::exp(-kLambda * dt);
+      const double L = (1.0 - E) / kLambda;
+      const double w1 = w_mean_ema_ + (w_before - w_mean_ema_) * E;
+      const double phi1 = tools::limit_rad(phi_before + w_before * L + w_mean_ema_ * (dt - L));
+
+      const double w_mix = std::clamp(alpha_lookahead_gain_ * gate, 0.0, 0.85);
+      const double dphi = tools::limit_rad(phi1 - x0_pred[6]);
+      const double dw = w1 - x0_pred[7];
+
+      ekf_.x[6] = tools::limit_rad(x0_pred[6] + w_mix * dphi);
+      ekf_.x[7] = x0_pred[7] + w_mix * dw;
+      base_dphi += w_mix * dphi;
+
+      const double spread = w_mix * (1.0 - w_mix);
+      ekf_.P(6, 6) += spread * dphi * dphi;
+      ekf_.P(6, 7) += spread * dphi * dw;
+      ekf_.P(7, 6) = ekf_.P(6, 7);
+      ekf_.P(7, 7) += spread * dw * dw;
+    }
+  }
+  if (dt > 0.03 && name != ArmorName::outpost && spin_predictor_.enabled()) {
+    const SpinPrediction sp = spin_predictor_.predict(dt, base_dphi, ekf_.x[7]);
+    if (sp.active) {
+      ekf_.x[6] = tools::limit_rad(phi_before + sp.dphi);
+      ekf_.x[7] = sp.w_pred;
+      ekf_.P(6, 6) += sp.var_dphi_extra;
+      ekf_.P(7, 7) += sp.var_w_extra;
+    }
+  }
+  if (dt > 0.03 && name != ArmorName::outpost && trans_predictor_.enabled()) {
+    const TransPrediction tp = trans_predictor_.predict(dt, p_before, v_before);
+    if (tp.active) {
+      ekf_.x[0] = p_before.x() + tp.dp.x() - self_vel.x() * dt;
+      ekf_.x[2] = p_before.y() + tp.dp.y() - self_vel.y() * dt;
+      ekf_.x[1] = tp.v_pred.x();
+      ekf_.x[3] = tp.v_pred.y();
+      ekf_.P(0, 0) += tp.cov_extra(0, 0);
+      ekf_.P(0, 2) += tp.cov_extra(0, 1);
+      ekf_.P(2, 0) += tp.cov_extra(1, 0);
+      ekf_.P(2, 2) += tp.cov_extra(1, 1);
+    }
+  }
+}
+
+void Target::predict_mean_only(double dt, const Eigen::Vector3d & self_vel)
+{
+  const double phi_before = ekf_.x[6];
+  const double w_before = ekf_.x[7];
+  const Eigen::Vector2d p_before(ekf_.x[0], ekf_.x[2]);
+  const Eigen::Vector2d v_before(ekf_.x[1], ekf_.x[3]);
+  double base_dphi = w_before * dt;
+  ekf_.x[0] += (ekf_.x[1] - self_vel.x()) * dt;
+  ekf_.x[2] += (ekf_.x[3] - self_vel.y()) * dt;
+  ekf_.x[4] += (ekf_.x[5] - self_vel.z()) * dt;
+  ekf_.x[6] = tools::limit_rad(ekf_.x[6] + ekf_.x[7] * dt);
+  ekf_.x[11] = tools::limit_rad(ekf_.x[11]);
+  ekf_.x[12] = tools::limit_rad(ekf_.x[12]);
+
+  if (
+    dt > 0.03 && alpha_lookahead_gain_ > 0.0 && adaptive_spin_mode_ >= 1 &&
+    name != ArmorName::outpost && update_count_ >= 20) {
+    const double gate = std::clamp((w_var_ema_ - 4.5) / 4.0, 0.0, 1.0);
+    if (gate > 0.0) {
+      const double x0_phi = ekf_.x[6];
+      const double x0_w = ekf_.x[7];
+      const double kLambda = ou_lambda_;
+      const double E = std::exp(-kLambda * dt);
+      const double L = (1.0 - E) / kLambda;
+      const double w1 = w_mean_ema_ + (w_before - w_mean_ema_) * E;
+      const double phi1 = tools::limit_rad(phi_before + w_before * L + w_mean_ema_ * (dt - L));
+
+      const double w_mix = std::clamp(alpha_lookahead_gain_ * gate, 0.0, 0.85);
+      const double dphi = tools::limit_rad(phi1 - x0_phi);
+      const double dw = w1 - x0_w;
+
+      ekf_.x[6] = tools::limit_rad(x0_phi + w_mix * dphi);
+      ekf_.x[7] = x0_w + w_mix * dw;
+      base_dphi += w_mix * dphi;
+    }
+  }
+  if (std::abs(dt) > 1e-4 && name != ArmorName::outpost && spin_predictor_.enabled()) {
+    const SpinPrediction sp = spin_predictor_.predict(dt, base_dphi, ekf_.x[7]);
+    if (sp.active) {
+      ekf_.x[6] = tools::limit_rad(phi_before + sp.dphi);
+      ekf_.x[7] = sp.w_pred;
+    }
+  }
+  if (std::abs(dt) > 1e-4 && name != ArmorName::outpost && trans_predictor_.enabled()) {
+    const TransPrediction tp = trans_predictor_.predict(dt, p_before, v_before);
+    if (tp.active) {
+      ekf_.x[0] = p_before.x() + tp.dp.x() - self_vel.x() * dt;
+      ekf_.x[2] = p_before.y() + tp.dp.y() - self_vel.y() * dt;
+      ekf_.x[1] = tp.v_pred.x();
+      ekf_.x[3] = tp.v_pred.y();
     }
   }
 }
 
 void Target::predict_ekf(double dt, const Eigen::Vector3d & self_vel)
 {
+  if (dt < 0.0) {
+    predict_mean_only(dt, self_vel);
+    return;
+  }
+
   // 状态转移矩阵
   // clang-format off
   Eigen::MatrixXd F{
@@ -137,7 +237,6 @@ void Target::predict_ekf(double dt, const Eigen::Vector3d & self_vel)
   // Piecewise White Noise Model
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   double v1, v1_z, v2;
-  double adaptive_gate = 0.0;
   if (name == ArmorName::outpost) {
     v1 = 0.5;   // 前哨站为静止建筑，仅保留微量水平过程噪声应对自身跑打/外参残差，避免远距 P 虚高
     v1_z = 0.2; // 前哨站竖直加速度方差
@@ -146,32 +245,25 @@ void Target::predict_ekf(double dt, const Eigen::Vector3d & self_vel)
     v1 = 8;     // 水平加速度方差：抑制云台快速跟随时图像-姿态微小错位被吸成假平动速度
     v1_z = 1;   // 竖直加速度方差：避免相邻板高度差 h 被 z/vz 吃掉
     v2 = 40;    // 角加速度方差（抑制换板时 w 剧烈甩动）
-    if (adaptive_spin_mode_ == 1 && update_count_ >= 20) {
-      // 双门控：
-      // 1) update_count_ >= 20 跳过冷启动收敛期，确保常规匀速/平移目标 gate 严格为 0（零回归）；
-      // 2) 仅当旋转角速度出现持续变化 (w_var_ema_ > 4.5) 时才允许 NIS 辅助放大 v2；
-      // 3) 上限 200 (5x) 兼顾 0.4~1.3Hz 变速段响应与抑制 w 尖峰过冲及假平移耦合。
-      const double alpha_excess = std::max(0.0, w_var_ema_ - 5.5);
-      const double nis_excess = (w_var_ema_ > 4.5) ? std::max(0.0, nis_ratio_ema_ - 2.6) : 0.0;
-      adaptive_gate = std::clamp(alpha_excess / 8.0 + nis_excess / 2.5, 0.0, 1.0);
-      v2 = 40.0 * (1.0 + 4.0 * adaptive_gate);
-    } else if (adaptive_spin_mode_ >= 2 && update_count_ >= 20) {
-      // 残差投影分轴自适应 Q (IAE)：利用 dx = K*y 分别估计旋转与平动过程噪声，快升慢降，不污染几何常量；
-      // 上限收紧至 v1<=32 (4x)、v2<=320 (8x)，避免 P 过度膨胀导致 Layer 2 P_phys 火控保守停火。
-      const double nis_boost = std::clamp((nis_fast_ema_ - 1.6) / 2.2, 0.0, 1.0);
-      const double w_eff = std::max(0.0, innov_w_ema_ - 4.5);
-      const double v_eff = std::max(0.0, innov_v_ema_ - 2.2);
-      const double v2_iae =
-        40.0 + 1.4 * w_eff * w_eff + 120.0 * nis_boost * (w_eff > 0.5 ? 1.0 : 0.25);
-      const double v1_iae =
-        8.0 + 1.2 * v_eff * v_eff + 12.0 * nis_boost * (v_eff > 0.3 ? 1.0 : 0.0);
-      v2 = std::clamp(v2_iae, 40.0, 320.0);
-      v1 = std::clamp(v1_iae, 8.0, 32.0);
+    if (adaptive_spin_mode_ >= 1 && update_count_ >= 20) {
+      // 分轴创新投影自适应过程噪声（IAE），几何常量 Q[8..12] 保持完全不变。
+      v1 = q_xy_adap_;
+      v2 = q_w_adap_;
     }
   }
-  auto a = dt * dt * dt * dt / 4;
-  auto b = dt * dt * dt / 2;
-  auto c = dt * dt;
+  double a, b, c;
+  if (dt <= 0.025) {
+    a = dt * dt * dt * dt / 4.0;
+    b = dt * dt * dt / 2.0;
+    c = dt * dt;
+  } else {
+    // 长时间前瞻（如 fly_time + fire_latency）按等效连续白噪声加速度 CWNA 累积（q_c = q_a * T_s），
+    // 避免单步 Q_DCA(dt) 假设整个飞行时间内恒定随机加速度导致协方差 P 虚高 10~20 倍。
+    const double ts = std::clamp(last_predict_dt_, 0.005, 0.025);
+    a = ts * dt * dt * dt / 3.0;
+    b = ts * dt * dt / 2.0;
+    c = ts * dt;
+  }
   // 预测过程噪声偏差的方差
   // clang-format off
   // 倾角与高度差是常量，给很小的过程噪声，避免 P 在早期塌成 0 后学不动。
@@ -503,10 +595,12 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
   };
 
   // 中心差分雅可比 H (z_dim x state_dim)
+  // h(x) 不依赖速度状态 col ∈ {1, 3, 5, 7}，跳过可直接减少 31% 的 h() 调用。
   constexpr double kStep = 1e-6;
   const int x_dim = static_cast<int>(ekf_.x.size());
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(z_dim, x_dim);
   for (int col = 0; col < x_dim; ++col) {
+    if (col == 1 || col == 3 || col == 5 || col == 7) continue;
     Eigen::VectorXd up = ekf_.x;
     Eigen::VectorXd down = ekf_.x;
     up[col] += kStep;
@@ -515,10 +609,27 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
   }
 
   Eigen::MatrixXd R = R_dig.asDiagonal();
-  const double prior_vx = ekf_.x[1];
-  const double prior_vy = ekf_.x[3];
-  const double prior_w = ekf_.x[7];
   ekf_.update(z, H, R, h, z_subtract);
+
+  if (name != ArmorName::outpost && spin_predictor_.enabled()) {
+    const double t_sec = std::chrono::duration<double>(t_.time_since_epoch()).count();
+    const double x_c = ekf_.x[0];
+    const double vx_c = ekf_.x[1];
+    const double y_c = ekf_.x[2];
+    const double vy_c = ekf_.x[3];
+    const double los_rate = (x_c * vy_c - y_c * vx_c) / std::max(0.25, x_c * x_c + y_c * y_c);
+    const double dt_sp =
+      (update_count_ > 0) ? tools::delta_time(t_, last_update_t_) : last_predict_dt_;
+    spin_predictor_.update(t_sec, ekf_.x[6], ekf_.x[7], vx_c, vy_c, los_rate, dt_sp);
+  }
+
+  if (name != ArmorName::outpost) {
+    const double t_sec = std::chrono::duration<double>(t_.time_since_epoch()).count();
+    Eigen::Matrix2d cov_p;
+    cov_p << ekf_.P(0, 0), ekf_.P(0, 2), ekf_.P(2, 0), ekf_.P(2, 2);
+    trans_predictor_.update(
+      t_sec, {ekf_.x[0], ekf_.x[2]}, {ekf_.x[1], ekf_.x[3]}, ekf_.x[6], ekf_.x[7], cov_p);
+  }
 
   if (adaptive_spin_mode_ >= 1 && name != ArmorName::outpost && update_count_ >= 15) {
     const double dt_eff = std::clamp(last_predict_dt_, 0.005, 0.05);
@@ -534,21 +645,63 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
     prev_w_ = cur_w;
     has_prev_w_ = true;
 
-    // 残差投影增量 dx = K * y（用于 Mode 2 快升慢降分轴自适应 Q）
-    const double innov_alpha = std::min(std::abs(ekf_.x[7] - prior_w) / dt_eff, 60.0);
-    const double innov_a_xy =
-      std::min(std::hypot(ekf_.x[1] - prior_vx, ekf_.x[3] - prior_vy) / dt_eff, 25.0);
-    if (update_count_ == 15) {
-      nis_fast_ema_ = nis_ratio;
-      innov_w_ema_ = innov_alpha;
-      innov_v_ema_ = innov_a_xy;
-    } else {
-      const double a_nis = (nis_ratio > nis_fast_ema_) ? 0.35 : 0.12;
-      const double a_w = (innov_alpha > innov_w_ema_) ? 0.35 : 0.10;
-      const double a_v = (innov_a_xy > innov_v_ema_) ? 0.30 : 0.10;
-      nis_fast_ema_ = (1.0 - a_nis) * nis_fast_ema_ + a_nis * nis_ratio;
-      innov_w_ema_ = (1.0 - a_w) * innov_w_ema_ + a_w * innov_alpha;
-      innov_v_ema_ = (1.0 - a_v) * innov_v_ema_ + a_v * innov_a_xy;
+    if (
+      ekf_.last_K.rows() == 13 && ekf_.last_K.cols() == z_dim && ekf_.last_S.rows() == z_dim &&
+      ekf_.last_S.cols() == z_dim && ekf_.last_dx.size() == 13) {
+      Eigen::MatrixXd Kv(3, z_dim);
+      Kv.row(0) = ekf_.last_K.row(1);
+      Kv.row(1) = ekf_.last_K.row(3);
+      Kv.row(2) = ekf_.last_K.row(7);
+      Eigen::Matrix3d C = Kv * ekf_.last_S * Kv.transpose();
+      C = 0.5 * (C + C.transpose());
+
+      const Eigen::Vector2d dv(ekf_.last_dx[1], ekf_.last_dx[3]);
+      const double dw = ekf_.last_dx[7];
+      const double gamma = ekf_.last_nis / std::max(1.0, ekf_.last_nis_threshold);
+      const double g_n = 0.5 + 0.5 * std::clamp((gamma - 0.7) / 0.6, 0.0, 1.0);
+
+      // 水平平动通道（独立判断，不互相阻塞）
+      double qxy_target = 8.0;
+      const Eigen::Matrix2d Cxy = C.topLeftCorner<2, 2>();
+      const double det_xy = Cxy(0, 0) * Cxy(1, 1) - Cxy(0, 1) * Cxy(1, 0);
+      if (Cxy(0, 0) > 1e-10 && Cxy(1, 1) > 1e-10 && det_xy > 1e-18) {
+        const Eigen::Vector2d Cxy_inv_dv = Cxy.ldlt().solve(dv);
+        const double lambda_xy = std::max(0.0, dv.dot(Cxy_inv_dv));
+        const double g_xy = std::clamp((lambda_xy - 5.991) / (13.816 - 5.991), 0.0, 1.0);
+        const double b_xy = std::max(0.0, dv.squaredNorm() - Cxy.trace()) / (2.0 * dt_eff * dt_eff);
+        qxy_target = std::clamp(8.0 + iae_gain_ * g_n * g_xy * b_xy, 8.0, q_xy_max_);
+        if (g_xy > 0.0) {
+          quiet_xy_count_ = 0;
+        } else {
+          quiet_xy_count_++;
+        }
+      } else {
+        quiet_xy_count_++;
+      }
+
+      // 旋转通道
+      double qw_target = 40.0;
+      if (C(2, 2) > 1e-10) {
+        const double lambda_w = (dw * dw) / C(2, 2);
+        const double g_w = std::clamp((lambda_w - 3.841) / (10.828 - 3.841), 0.0, 1.0);
+        const double b_w = std::max(0.0, dw * dw - C(2, 2)) / (dt_eff * dt_eff);
+        qw_target = std::clamp(40.0 + iae_gain_ * g_n * g_w * b_w, 40.0, q_w_max_);
+        if (g_w > 0.0) {
+          quiet_w_count_ = 0;
+        } else {
+          quiet_w_count_++;
+        }
+      } else {
+        quiet_w_count_++;
+      }
+
+      // 快升慢降非对称 EMA（tau_up=0.025s, tau_down=0.16s）+ 有限时间精确复位
+      const double a_up = 1.0 - std::exp(-dt_eff / 0.025);
+      const double a_dn = 1.0 - std::exp(-dt_eff / 0.16);
+      q_xy_adap_ += ((qxy_target > q_xy_adap_) ? a_up : a_dn) * (qxy_target - q_xy_adap_);
+      q_w_adap_ += ((qw_target > q_w_adap_) ? a_up : a_dn) * (qw_target - q_w_adap_);
+      if (quiet_xy_count_ >= 40 || (q_xy_adap_ - 8.0) < 0.08) q_xy_adap_ = 8.0;
+      if (quiet_w_count_ >= 40 || (q_w_adap_ - 40.0) < 0.40) q_w_adap_ = 40.0;
     }
   }
 

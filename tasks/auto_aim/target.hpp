@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "armor.hpp"
+#include "spin_predictor.hpp"
 #include "tools/extended_kalman_filter.hpp"
+#include "translation_predictor.hpp"
 
 namespace auto_aim
 {
@@ -41,6 +43,13 @@ public:
     std::chrono::steady_clock::time_point t,
     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   void predict(double dt, const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  void predict_mean_only(double dt, const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  void shift_position(const Eigen::Vector3d & delta)
+  {
+    ekf_.x[0] += delta.x();
+    ekf_.x[2] += delta.y();
+    ekf_.x[4] += delta.z();
+  }
   void update(const Armor & armor);
   // 用当前状态的倾角和预测 yaw 消掉 solvePnP 的 yaw 双解，再做匹配和更新；被门限拒收时返回 false。
   bool update(Armor & armor, const Solver & solver);
@@ -56,6 +65,7 @@ public:
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
+  std::chrono::steady_clock::time_point timestamp() const { return t_; }
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
   // 在 armor_xyza_list() 的 [x, y, z, yaw] 后追加环 roll/pitch。只给显示，EKF 接口不变。
   std::vector<Eigen::Vector<double, 6>> armor_xyzayp_list() const;
@@ -72,13 +82,32 @@ public:
   void set_adaptive_spin_mode(int mode) { adaptive_spin_mode_ = mode; }
   int adaptive_spin_mode() const { return adaptive_spin_mode_; }
   void set_alpha_lookahead_gain(double gain) { alpha_lookahead_gain_ = gain; }
+  void set_adaptive_q_params(double iae_gain, double q_xy_max, double q_w_max, double ou_lambda)
+  {
+    iae_gain_ = std::clamp(iae_gain, 0.0, 5.0);
+    q_xy_max_ = std::clamp(q_xy_max, 8.0, 600.0);
+    q_w_max_ = std::clamp(q_w_max, 40.0, 800.0);
+    ou_lambda_ = std::clamp(ou_lambda, 0.5, 15.0);
+  }
+  void set_harmonic_predictor(bool enable, double omega_lag_s = 0.025)
+  {
+    SpinPredictorConfig cfg = spin_predictor_.config();
+    cfg.enabled = enable;
+    cfg.omega_lag_s = omega_lag_s;
+    spin_predictor_.set_config(cfg);
+  }
+  void set_trans_predictor_config(const TransPredictorConfig & cfg)
+  {
+    trans_predictor_.set_config(cfg);
+  }
+  const TranslationPredictor & trans_predictor() const { return trans_predictor_; }
 
 private:
-  int armor_num_;
-  int switch_count_;
-  int update_count_;
+  int armor_num_ = 4;
+  int switch_count_ = 0;
+  int update_count_ = 0;
 
-  bool is_switch_, is_converged_;
+  bool is_switch_ = false, is_converged_ = false;
   int adaptive_spin_mode_ = 0;
   double alpha_lookahead_gain_ = 0.0;
   double prev_w_ = 0.0;
@@ -91,8 +120,18 @@ private:
   double innov_w_ema_ = 0.0;
   double innov_v_ema_ = 0.0;
   double last_predict_dt_ = 0.01;
+  double q_xy_adap_ = 8.0;
+  double q_w_adap_ = 40.0;
+  int quiet_xy_count_ = 0;
+  int quiet_w_count_ = 0;
+  double iae_gain_ = 1.2;
+  double q_xy_max_ = 120.0;
+  double q_w_max_ = 240.0;
+  double ou_lambda_ = 3.5;
 
   tools::ExtendedKalmanFilter ekf_;
+  SpinPredictor spin_predictor_;
+  TranslationPredictor trans_predictor_;
   std::chrono::steady_clock::time_point t_;
   std::chrono::steady_clock::time_point last_update_t_;
 

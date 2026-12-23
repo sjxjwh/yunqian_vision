@@ -82,7 +82,9 @@ public:
     const std::vector<SimArmorPlate> & armors,
     const Eigen::Vector3d & muzzle_origin = Eigen::Vector3d::Zero(),
     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero(),
-    uint64_t * out_fired_shot_id = nullptr, int force_shots = -1);
+    uint64_t * out_fired_shot_id = nullptr, int force_shots = -1,
+    double fire_t_sec = -1.0, const Eigen::Vector3d * fire_muzzle_ypr = nullptr,
+    const Eigen::Vector3d * fire_muzzle_origin = nullptr);
 
   void reset();
 

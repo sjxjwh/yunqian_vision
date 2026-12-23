@@ -68,6 +68,8 @@ struct GimbalState
   float vz = 0.0f;
   float bullet_speed;
   uint16_t bullet_count;
+  // 预留：电控上传火控战术档位（0=Normal 默认远距省弹，1=ForceBurst 不分远近高 DPS，2=Eco；待串口帧扩展后填充）
+  uint8_t fire_mode = 0;
 };
 
 class Gimbal
