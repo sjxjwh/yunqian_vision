@@ -683,7 +683,10 @@ bool Planner::check_ballistic_hit(
       out_diag->sigma_y_m = best_sig_y;
       out_diag->sigma_z_m = best_sig_z;
     }
-    return has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= eff_thresh);
+    const double hyst_thresh = last_prob_fire_ ? std::max(0.35, eff_thresh - 0.06) : eff_thresh;
+    const bool fire_ok = has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= hyst_thresh);
+    last_prob_fire_ = fire_ok;
+    return fire_ok;
   }
 
   if (margin_hit) {
