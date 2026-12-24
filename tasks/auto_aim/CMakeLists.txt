@@ -34,6 +34,8 @@ set(AUTO_AIM_SRCS
     solver.cpp
     aimer.cpp
     aim_corrector.cpp
+    spin_predictor.cpp
+    translation_predictor.cpp
     target.cpp
     tracker.cpp
     voter.cpp

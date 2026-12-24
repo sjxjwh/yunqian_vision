@@ -150,7 +150,9 @@ SimMetricsSnapshot SimMetrics::update(
   double t_sec, const Eigen::Vector3d & muzzle_ypr, bool control, double plan_yaw,
   double plan_pitch, bool fire_cmd, double bullet_speed,
   const std::vector<SimArmorPlate> & armors, const Eigen::Vector3d & muzzle_origin,
-  const Eigen::Vector3d & self_vel, uint64_t * out_fired_shot_id, int force_shots)
+  const Eigen::Vector3d & self_vel, uint64_t * out_fired_shot_id, int force_shots,
+  double fire_t_sec, const Eigen::Vector3d * fire_muzzle_ypr,
+  const Eigen::Vector3d * fire_muzzle_origin)
 {
   if (out_fired_shot_id) *out_fired_shot_id = 0;
   // 仿真重启或时间回退时清空飞行中弹丸
@@ -311,10 +313,14 @@ SimMetricsSnapshot SimMetrics::update(
   }
   if (shots_to_spawn > 0) {
     const double v = (bullet_speed > 5.0 && bullet_speed < 40.0) ? bullet_speed : 23.0;
-    const double cy = std::cos(muzzle_ypr[0]);
-    const double sy = std::sin(muzzle_ypr[0]);
-    const double cp = std::cos(muzzle_ypr[1]);
-    const double sp = std::sin(muzzle_ypr[1]);
+    const Eigen::Vector3d & spawn_ypr = fire_muzzle_ypr ? *fire_muzzle_ypr : muzzle_ypr;
+    const Eigen::Vector3d & spawn_origin = fire_muzzle_origin ? *fire_muzzle_origin : muzzle_origin;
+    const double spawn_t =
+      (fire_t_sec >= 0.0 && fire_t_sec <= t_sec && (t_sec - fire_t_sec) <= 0.1) ? fire_t_sec : t_sec;
+    const double cy = std::cos(spawn_ypr[0]);
+    const double sy = std::sin(spawn_ypr[0]);
+    const double cp = std::cos(spawn_ypr[1]);
+    const double sp = std::sin(spawn_ypr[1]);
     // 视觉世界系 pitch 抬头为负，R_muzzle2world * (1, 0, 0)^T = (cy*cp, sy*cp, -sp)；叠加自身底盘速度 self_vel
     const Eigen::Vector3d v0 = self_vel + v * Eigen::Vector3d(cy * cp, sy * cp, -sp);
     const double max_dist = (target_max_dist > 0.2) ? (target_max_dist + 0.8) : 12.0;
@@ -322,19 +328,51 @@ SimMetricsSnapshot SimMetrics::update(
     for (int i = 0; i < shots_to_spawn; ++i) {
       Bullet b;
       b.id = next_shot_id_++;
-      b.t0 = t_sec;
-      b.last_t = t_sec;
-      b.p0 = muzzle_origin;
+      b.t0 = spawn_t;
+      b.last_t = spawn_t;
+      b.p0 = spawn_origin;
       b.v0 = v0;
       b.vel = v0;
       b.prev_pos = b.p0;
       b.max_dist = max_dist;
+      // 若真实发射帧早于当前帧 t_sec，补齐 [spawn_t, t_sec] 初始飞行段，避免虚拟弹丸相位滞后
+      const double lead_dt = t_sec - spawn_t;
+      if (lead_dt > 1e-6) {
+        if (air_k_ <= 0.0) {
+          const Eigen::Vector3d dpos =
+            b.vel * lead_dt + Eigen::Vector3d(0.0, 0.0, -0.5 * GRAVITY * lead_dt * lead_dt);
+          b.vel.z() -= GRAVITY * lead_dt;
+          b.prev_pos = b.p0 + dpos - self_vel * lead_dt;
+        } else {
+          const int substeps = std::max(1, static_cast<int>(std::ceil(lead_dt / 0.005)));
+          const double h = lead_dt / substeps;
+          Eigen::Vector3d pos = b.p0;
+          Eigen::Vector3d vel = b.vel;
+          auto accel = [this](const Eigen::Vector3d & vv) -> Eigen::Vector3d {
+            return Eigen::Vector3d(0.0, 0.0, -GRAVITY) - air_k_ * vv.norm() * vv;
+          };
+          for (int s = 0; s < substeps; ++s) {
+            const Eigen::Vector3d a1 = accel(vel);
+            const Eigen::Vector3d v2 = vel + 0.5 * h * a1;
+            const Eigen::Vector3d a2 = accel(v2);
+            const Eigen::Vector3d v3 = vel + 0.5 * h * a2;
+            const Eigen::Vector3d a3 = accel(v3);
+            const Eigen::Vector3d v4 = vel + h * a3;
+            const Eigen::Vector3d a4 = accel(v4);
+            pos += (h / 6.0) * (vel + 2.0 * v2 + 2.0 * v3 + v4);
+            vel += (h / 6.0) * (a1 + 2.0 * a2 + 2.0 * a3 + a4);
+          }
+          b.prev_pos = pos - self_vel * lead_dt;
+          b.vel = vel;
+        }
+        b.last_t = t_sec;
+      }
 
       bullets_.push_back(b);
       shots_++;
       if (out_fired_shot_id) *out_fired_shot_id = b.id;
     }
-    last_shot_t_ = t_sec;
+    last_shot_t_ = spawn_t;
   }
 
   SimMetricsSnapshot snap;

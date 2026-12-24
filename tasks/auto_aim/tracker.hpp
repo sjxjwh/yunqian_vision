@@ -40,6 +40,15 @@ private:
   bool use_uvl_ekf_ = true;
   bool use_focus_roi_ = true;
   bool use_adaptive_spin_q_ = true;
+  int adaptive_spin_mode_ = 1;
+  double spin_alpha_lookahead_gain_ = 0.0;
+  double iae_gain_ = 1.2;
+  double q_xy_max_ = 120.0;
+  double q_w_max_ = 240.0;
+  double ou_lambda_ = 3.5;
+  bool use_harmonic_predictor_ = false;
+  double harmonic_omega_lag_s_ = 0.025;
+  TransPredictorConfig trans_predictor_cfg_{};
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

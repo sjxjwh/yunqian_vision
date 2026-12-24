@@ -124,7 +124,25 @@ pub fn remote_vehicle_controls(
     >,
 ) {
     let controller = controller.remote;
-    let input = controller.movement;
+    let mut input = controller.movement;
+    if input.length_squared() < 1e-6 {
+        static STRAFE_CFG: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+        let &(amp, hz) = STRAFE_CFG.get_or_init(|| {
+            let a = std::env::var("DAEDALUS_ENEMY_STRAFE_AMP")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            let f = std::env::var("DAEDALUS_ENEMY_STRAFE_HZ")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.4);
+            (a, f)
+        });
+        if amp.abs() > 1e-5 {
+            let phase = std::f32::consts::TAU * hz * time.elapsed_secs();
+            input.x = amp * phase.cos();
+        }
+    }
     let boost = controller.boost_multiplier();
 
     let (infantry_global_transform, mut forces, &Mass(mass), mut dynamic) = infantry.into_inner();

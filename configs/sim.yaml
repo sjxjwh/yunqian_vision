@@ -40,7 +40,21 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 150
 use_uvl_ekf: true
 use_focus_roi: true
-use_adaptive_spin_q: true  # 门控自适应角加速度过程噪声（常规目标零回归，0.4~1.8Hz 变速小陀螺自动放大 v2）
+use_adaptive_spin_q: true  # 分轴创新投影自适应过程噪声（恒速零回归，变速/横移自动放大）
+adaptive_spin_mode: 1
+iae_gain: 1.8
+q_xy_max: 160.0
+q_w_max: 320.0
+ou_lambda: 2.0
+spin_alpha_lookahead_gain: 0.35
+use_harmonic_predictor: true
+harmonic_omega_lag_s: 0.045
+use_trans_predictor: true
+trans_mu_ground: 0.90
+trans_burst_factor: 1.80
+trans_tau_a: 0.40
+trans_pos_lag_s: 0.0
+trans_enable_harmonic: true
 
 #####-----aimer参数-----#####
 yaw_offset: 0
@@ -70,16 +84,18 @@ fire_thresh: 0.005
 shoot_offset: 2
 fire_margin: 0.85
 max_fire_angle: 55 # degree
-# Layer 2 物理不确定度 + Layer 3 残差 MLP 距离自适应概率开火（fire_prob_thresh=0 回退固定 fire_margin）
-# 中近距 (<=3.0m) 0.70 保爆发；远距 (>=5.0m) 0.62 避免过严卡死 6m 输出，同时过滤低概率废弹
-fire_prob_thresh: 0.70
-fire_prob_thresh_far: 0.62
-fire_prob_dist_near: 3.0
-fire_prob_dist_far: 5.0
+# Layer 2 物理不确定度（完整 J_x P J_x^T 斜投影 + CWNA 长时协方差）距离自适应概率开火（fire_prob_thresh=0 回退固定 fire_margin）
+# 默认档（Normal）：近中距 (<=4.2m) 0.55 兼顾高命中与高输出，远距 (>=5.8m) 抬升至 0.72 默认省弹保命中率；
+# 电控上传高 DPS 标志位（ForceBurst）后跳过远距抬升并统一降阈至 0.35 进入不分远近的高 DPS 压制模式。
+fire_prob_thresh: 0.55
+fire_prob_thresh_far: 0.72
+fire_prob_dist_near: 4.2
+fire_prob_dist_far: 5.8
 # 前哨站最大 DPS 专用火控（固定建筑匀速 2.51 rad/s，不走远距 Peek 抬升与四板步兵 MLP）
 outpost_fire_prob_thresh: 0.45
 outpost_max_fire_angle: 70 # degree
-use_fire_mlp: true
+# 原 Layer 3 残差 MLP 权重基于旧版保守 P_phys 训练，启用会抵消新版斜投影远距省弹校准；重训前默认关闭
+use_fire_mlp: false
 # 机械组可保证 5m 静止散布在单块小装甲板内 (3σ <= 67.5mm -> σ <= 0.25°)，默认先验 0.20°；开启 AimCorrector 后由实测散布自动 EMA 更新
 gun_sigma_yaw_deg: 0.20
 gun_sigma_pitch_deg: 0.20
@@ -94,8 +110,10 @@ max_fire_rate_hz: 10.0
 # 真实云台 yaw: 额定3.5Nm/峰值12.5Nm, J=0.0146 kg*m^2 -> 实测有效峰值 114.5 rad/s^2、DM4310 规划上限 210；
 # 100 Hz 闭环实测 180.0 兼顾小陀螺快速换板与无过冲，缩短换板死区拉长开火占空比
 max_yaw_acc: 180.0
-Q_yaw: [2e7, 0]
+Q_yaw: [6.25e6, 625.0]
 R_yaw: [1]
+# 双边零相位平滑器下高速段（|omega_rel| >= 0.8 rad/s）按 45° 解析切板（高 DPS / 低跟踪 RMS）；设 false 退回迟滞切板
+analytic_zero_phase_switch: true
 max_pitch_acc: 100
 Q_pitch: [9e6, 0]
 R_pitch: [1]

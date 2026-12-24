@@ -5,14 +5,16 @@ enemy_color: "red"
 yolo_name: yolov5
 classify_model: assets/tiny_resnet.onnx
 yolo11_model_path: assets/yolo11.xml
+trt_engine_path: assets/yolov5_nms.fp16.engine   # 带官方 EfficientNMS_TRT（22 维输出，匹配 yolov5.cpp）
 yolov8_model_path: assets/yolov8.xml
 yolov5_model_path: assets/yolov5.xml
-device: GPU
-min_confidence: 0.8
+device: CPU
+min_confidence: 0.65
+vote_frames: 5            # 识别平滑：最近 N 帧多数票（0=关闭）
 use_traditional: true
 
 #####-----ROI-----#####
-roi: 
+roi:
   x: 420
   y: 50
   width: 600
@@ -21,7 +23,7 @@ roi:
 use_roi: false
 
 #####-----传统方法参数-----#####
-threshold: 150
+threshold: 110
 max_angle_error: 45 # degree
 min_lightbar_ratio: 1.5
 max_lightbar_ratio: 20
@@ -30,46 +32,46 @@ min_armor_ratio: 1
 max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25 # degree
-min_confidence: 0.8
 
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
+use_uvl_ekf: true         # 图像平面 UVL+深度差 多观测联合更新与图像空间匹配（false=旧 YPDA）
+use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧自动扩回全图）
+use_adaptive_spin_q: true # 门控自适应角加速度过程噪声
 
 #####-----aimer参数-----#####
-yaw_offset: -2 # degree -2.5
-pitch_offset: 0 # degree 2
-comming_angle: 60 # degree
-leaving_angle: 20 # degree
-decision_speed: 8 # rad/s
-high_speed_delay_time: 0.015 # s
-low_speed_delay_time: 0.015 # s
+yaw_offset: 0.8           # degree（4m 静止靶 1.5° 偏左 -> 向右回调至 +0.8°）
+pitch_offset: 0.9         # degree（4m 静止靶 1.5° 偏上 -> 向下回调至 +0.9°）
+comming_angle: 55         # degree
+leaving_angle: 20         # degree
+decision_speed: 7         # rad/s
+high_speed_delay_time: 0.040 # s（补齐完整物理链路延迟：相机/IMU 采集传输 T_cam + 串口下发 + 云台伺服响应 ≈ 40ms）
+low_speed_delay_time: 0.040  # s planner use this value
 
 #####-----shooter参数-----#####
-first_tolerance: 3 # 近距离射击容差，degree
-second_tolerance: 2 # 远距离射击容差，degree
-judge_distance: 2 #距离判断阈值
-auto_fire: true # 是否由自瞄控制射击
+first_tolerance: 3        # 近距离射击容差，degree
+second_tolerance: 2       # 远距离射击容差，degree
+judge_distance: 2         # 距离判断阈值
+auto_fire: true           # 是否由自瞄控制射击
 
 camera_name: "hikrobot"
-exposure_ms: 2
-gain: 16
+exposure_ms: 3.0
+frame_rate: 100           # 相机出图上限（对齐 MPC 100 Hz）
+gain: 16.9
 vid_pid: "2bdf:0001"
 
-#  1  0  0
-#  0  1  0
-#  0  0  1
-
+# 电控已按上 pitch 末端世界系 ENU 输出归一化 ZYX 四元数，无需额外安装矩阵旋转
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
-# 重投影误差: 0.3145px
-camera_matrix: [1851.7070167840545, 0, 721.12585328714192, 0, 1851.8175594364079, 571.69879709276688, 0, 0, 1]
-distort_coeffs: [-0.093662536083526302, 0.18945726820633155, -0.00040424349861928674, -0.0040568403852123142, 0]
+# 复用四号步兵 NX (~/dz_new/src/auto_aim/config/detector.yaml) 实测内参（1440x1080）
+camera_matrix: [1807.145419174273, 0.0, 707.1512738542311, 0.0, 1807.981338462643, 550.9763652269046, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.07683294847188443, 0.2587479287919757, -0.001060080486219456, -0.001580200419466305, -1.342895207512797]
 
-# 相机同理想情况的偏角: yaw-1.61 pitch-0.82 roll-0.61 degree
-R_camera2gimbal: [0.02823004230930648, -0.014076983590428133, 0.99950232778328707, -0.99954530259354468, -0.010995644138609872, 0.028076393521179785, 0.010594940981141165, -0.99984045444409364, -0.014380990321749998]
-t_camera2gimbal: [0.045517325957791413, 0.10544338092767802, 0.034649710880185793]
+# 复用四号步兵 NX (~/dz_new & ~/yunqian) 实测手眼外参（相机原点在上 pitch 坐标系下，单位 m）
+R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
+t_camera2gimbal: [0.1536, -0.061325, 0.0097]
 
 #####-----cboard参数-----#####
 quaternion_canid: 0x100
@@ -78,22 +80,52 @@ send_canid: 0xff
 can_interface: "can0"
 
 #####-----gimbal参数-----#####
-com_port: "/dev/gimbal"
+com_port: "/dev/ttyACM0"
+pitch_up_positive: true   # SP 协议 pitch 抬头为正，与 betarobot_all_rudder_gimbal 一致
+pitch_min_deg: -12.5      # 对齐 robot_def.h PITCH_POS_LIMIT_MIN (-0.218 rad ≈ -12.49°)
+pitch_max_deg: 29.9       # 对齐 robot_def.h PITCH_POS_LIMIT_MAX (+0.522 rad ≈ +29.91°)
+use_euler_q: false        # 电控直接发送上 pitch 末端 ENU 四元数（含基座 roll）
+camera_latency_ms: 0.0    # ms（实测 20ms 会破坏相机-IMU 时间同步导致 EKF 发散，严格锁死 0.0ms）
+zero_vel_ff: false        # 开启下发速度/加速度前馈（联调排查时可临时置 true）
+yaw_kp: 0
+yaw_kd: 0
+pitch_kp: 0
+pitch_kd: 0
 
 #####-----planner-----#####
-fire_thresh: 0.003
+air_k: 0.02043            # 17mm 弹丸二维耦合二次空气阻力系数 (m^-1)
+gun_sigma_yaw_deg: 0.20   # 5m 静止散布单板内 (3σ <= 67.5mm)
+gun_sigma_pitch_deg: 0.20
+fire_latency_s: 0.080     # s（对齐 500Hz MCU 探针实测中位数 81ms；65ms 已零脱靶但略偏右，补齐最后 15ms 居中）
+fire_delay_jitter_s: 0.015 # s（实测拨盘相位抖动）
+fire_thresh: 0.0035
+fire_margin: 0.65
+max_fire_angle: 30        # degree（收紧至 ±30° 黄金正对窗，切掉换板初期/离开边缘废弹）
+fire_prob_thresh: 0.58    # Layer 2 物理不确定度概率火控（匹配 fire_delay_jitter_s=15ms，避免摩擦轮震动收窄/漏窗）
+fire_prob_thresh_far: 0.72 # 远距平滑收紧阈值
+fire_prob_dist_near: 3.5
+fire_prob_dist_far: 5.5
+outpost_fire_prob_thresh: 0.45
+outpost_max_fire_angle: 70
 
-max_yaw_acc: 50
-Q_yaw: [9e6, 0]
+max_yaw_acc: 55.0         # rad/s^2（适度放开高速换板回甩加速度）
+Q_yaw: [2.0e6, 0]
 R_yaw: [1]
+gimbal_yaw_wn: 0.0
+gimbal_yaw_zeta: 0.7
+Q_yaw_plant: [40.0, 0.08]
+R_yaw_plant: [2.5]
+max_yaw_cmd_offset: 0.14  # rad (~8°)
 
-max_pitch_acc: 100
-Q_pitch: [9e6,0]
+max_pitch_acc: 55.0       # rad/s^2（适度放开高低板切换加速度）
+Q_pitch: [9e6, 0]
 R_pitch: [1]
+gimbal_pitch_wn: 0.0
+gimbal_pitch_zeta: 0.7
 
 #####-----buff_detector参数-----#####
 model: "assets/yolo11_buff_int8.xml"
 
 #####-----buff_aimer参数-----#####
-fire_gap_time: 0.520   # s
-predict_time: 0.100     # s
+fire_gap_time: 0.700      # s
+predict_time: 0.120       # s

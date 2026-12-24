@@ -28,11 +28,37 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   use_focus_roi_ = yaml["use_focus_roi"] ? yaml["use_focus_roi"].as<bool>() : true;
   use_adaptive_spin_q_ =
     yaml["use_adaptive_spin_q"] ? yaml["use_adaptive_spin_q"].as<bool>() : true;
+  adaptive_spin_mode_ = yaml["adaptive_spin_mode"] ? yaml["adaptive_spin_mode"].as<int>()
+                                                   : (use_adaptive_spin_q_ ? 1 : 0);
+  spin_alpha_lookahead_gain_ =
+    yaml["spin_alpha_lookahead_gain"] ? yaml["spin_alpha_lookahead_gain"].as<double>() : 0.0;
+  if (yaml["iae_gain"]) iae_gain_ = yaml["iae_gain"].as<double>();
+  if (yaml["q_xy_max"]) q_xy_max_ = yaml["q_xy_max"].as<double>();
+  if (yaml["q_w_max"]) q_w_max_ = yaml["q_w_max"].as<double>();
+  if (yaml["ou_lambda"]) ou_lambda_ = yaml["ou_lambda"].as<double>();
+  use_harmonic_predictor_ =
+    yaml["use_harmonic_predictor"] ? yaml["use_harmonic_predictor"].as<bool>() : false;
+  harmonic_omega_lag_s_ =
+    yaml["harmonic_omega_lag_s"] ? yaml["harmonic_omega_lag_s"].as<double>() : 0.025;
+  trans_predictor_cfg_.enabled =
+    yaml["use_trans_predictor"] ? yaml["use_trans_predictor"].as<bool>() : false;
+  if (yaml["trans_mu_ground"]) trans_predictor_cfg_.mu_ground = yaml["trans_mu_ground"].as<double>();
+  if (yaml["trans_burst_factor"])
+    trans_predictor_cfg_.burst_factor = yaml["trans_burst_factor"].as<double>();
+  if (yaml["trans_tau_a"]) trans_predictor_cfg_.tau_a = yaml["trans_tau_a"].as<double>();
+  if (yaml["trans_pos_lag_s"])
+    trans_predictor_cfg_.pos_lag_s = yaml["trans_pos_lag_s"].as<double>();
+  if (yaml["trans_enable_harmonic"])
+    trans_predictor_cfg_.enable_harmonic = yaml["trans_enable_harmonic"].as<bool>();
   tools::logger()->info(
-    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: {}",
+    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: mode={} | 二阶前瞻增益: {:.2f} | "
+    "谐波预测: {} | 平移旁路预测: {}",
     use_uvl_ekf_ ? "UVL+Diff 图像重投影" : "YPDA PnP 位姿",
     use_focus_roi_ ? "开启" : "关闭",
-    use_adaptive_spin_q_ ? "开启" : "关闭");
+    adaptive_spin_mode_,
+    spin_alpha_lookahead_gain_,
+    use_harmonic_predictor_ ? "开启" : "关闭",
+    trans_predictor_cfg_.enabled ? "开启" : "关闭");
 }
 
 cv::Rect Tracker::focus_roi(
@@ -292,7 +318,11 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     target_ = Target(armor, t, radius, 4, P0_dig);
   }
 
-  target_.set_adaptive_spin_mode(use_adaptive_spin_q_ ? 1 : 0);
+  target_.set_adaptive_spin_mode(adaptive_spin_mode_);
+  target_.set_alpha_lookahead_gain(spin_alpha_lookahead_gain_);
+  target_.set_adaptive_q_params(iae_gain_, q_xy_max_, q_w_max_, ou_lambda_);
+  target_.set_harmonic_predictor(use_harmonic_predictor_, harmonic_omega_lag_s_);
+  target_.set_trans_predictor_config(trans_predictor_cfg_);
   return true;
 }
 

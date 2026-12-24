@@ -93,6 +93,11 @@ struct ViewerFrame
   // 视觉弹道闭环（AimCorrector::status().dump()），为空表示未启用
   std::string corrector_json;
 
+  // 仿真物理真值（仅仿真评估用：相对当前云台原点）
+  bool has_gt_target = false;
+  std::array<double, 3> gt_target_center{0.0, 0.0, 0.0};
+  std::vector<std::array<double, 4>> gt_armors;
+
   // 视觉主循环实测帧率（FPS，EMA 平滑），用于网页相机画面左上角显示；0 表示未统计
   double vision_fps = 0.0;
 };

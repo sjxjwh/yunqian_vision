@@ -209,6 +209,9 @@ private:
   FireResidualMLP fire_mlp_;
   double fire_delay_jitter_s_ = 0.005;         // 发弹延迟随机抖动标准差 (s)
   double fire_latency_s_ = 0.0;                // 开火决策到弹丸真正出膛的确定性延迟 (s)，0 表示按"此刻出膛"评估
+  double select_tb_max_ = 0.015;               // 选板方向偏置最大预见时间 (s)
+  double select_hyst_rad_ = 0.06;              // 选板代价滞回角 (rad)
+  bool analytic_zero_phase_switch_ = true;     // 双边零相位平滑器下高速段按 45° 解析切板（无重复提前偏置与滚动迟滞）
   double muzzle_z_offset_ = 0.0;
   double air_k_ = 0.0;
   double fire_thresh_;
@@ -222,6 +225,18 @@ private:
   SelfMotion active_self_motion_{};
   bool use_yaw_plant_ = false;
   bool use_pitch_plant_ = false;
+  bool has_prev_gimbal_ = false;
+  mutable bool last_prob_fire_ = false;        // 概率火控轻量滞回状态（仅抑制窗内单帧毛刺）
+  mutable int fire_hold_cnt_ = 0;              // 震动防抖桥接计数（最多维持 2 帧=20ms，防止摩擦轮抖动切碎开火窗）
+  Eigen::Vector2d prev_gimbal_yp_ = Eigen::Vector2d::Zero();
+  std::chrono::steady_clock::time_point prev_gimbal_t_{};
+  Eigen::Vector2d gimbal_vel_filt_ = Eigen::Vector2d::Zero();
+
+  // TinyMPC 跨拍 warm-start 状态（仅非 plant 无量纲双积分器模式使用）
+  bool has_prev_solve_ = false;
+  double prev_yaw0_ = 0.0;
+  double prev_pitch0_ = 0.0;
+  std::chrono::steady_clock::time_point prev_solve_t_{};
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;
@@ -229,12 +244,19 @@ private:
   void setup_yaw_solver(const std::string & config_path);
   void setup_pitch_solver(const std::string & config_path);
 
+  Plan plan_impl(
+    Target target, double bullet_speed, std::optional<Eigen::Vector2d> gimbal_yp,
+    const SelfMotion & self_motion, const std::optional<Target> & target_obs, double obs_to_now);
+
   Eigen::Vector3d muzzle_offset_in_world(double yaw, double pitch, double roll) const;
   bool check_ballistic_hit(
     const Target & hit_target, double bullet_speed, double fly_time, double muzzle_yaw,
     double muzzle_pitch, FireDiagnostics * out_diag = nullptr) const;
   Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
-  Trajectory get_trajectory(Target target, double yaw0, double bullet_speed);
+  Eigen::Matrix<double, 2, 1> aim_with_hyst(
+    const Target & target, double bullet_speed, int & plate_id_io);
+  Trajectory get_trajectory(
+    const Target & anchor, double base_offset, double fly_time, double yaw0, double bullet_speed);
 };
 
 }  // namespace auto_aim

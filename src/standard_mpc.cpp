@@ -177,6 +177,13 @@ int main(int argc, char * argv[])
 
         auto target = target_queue.front();
         auto gs = gimbal.state();
+        if (gs.fire_mode == 1) {
+          planner.set_fire_tactical_mode(auto_aim::FireTacticalMode::Burst);
+        } else if (gs.fire_mode == 2) {
+          planner.set_fire_tactical_mode(auto_aim::FireTacticalMode::Eco);
+        } else {
+          planner.set_fire_tactical_mode(auto_aim::FireTacticalMode::Normal);
+        }
         auto_aim::SelfMotion self_motion;
         self_motion.vel = Eigen::Vector3d(gs.vx, gs.vy, gs.vz);
         self_motion.roll = static_cast<double>(gs.roll);

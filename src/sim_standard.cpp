@@ -44,6 +44,7 @@ const std::string keys =
   "{dump-shots     |                        | 可选：导出每发弹丸特征与 recon/gt 结算对比 CSV 路径}"
   "{fire-hz f      | 20.0                   | 虚拟发弹评估射频 (Hz)，与仿真 cooldown=0.05s 对齐}"
   "{corrector      | false                  | 启用视觉弹道闭环预览（在画面叠加虚拟弹道/ROI/检测配对）}"
+  "{burst          | false                  | 模拟电控上传高 DPS 爆发标志位（不分远近进入 ForceBurst）}"
   "{profile p      | false                  | 每秒输出视觉/控制分项耗时与帧率抖动(avg/p95/max/std) }"
   "{@config-path   | configs/sim.yaml       | 位置参数，yaml配置文件路径 }";
 
@@ -378,7 +379,13 @@ int main(int argc, char * argv[])
   auto_aim::Aimer aimer(config_path);
   auto_aim::Shooter shooter(config_path);
   std::unique_ptr<auto_aim::Planner> planner;
-  if (use_planner) planner = std::make_unique<auto_aim::Planner>(config_path);
+  if (use_planner) {
+    planner = std::make_unique<auto_aim::Planner>(config_path);
+    if (cli.get<bool>("burst")) {
+      planner->set_fire_tactical_mode(auto_aim::FireTacticalMode::Burst);
+      tools::logger()->info("[Sim] 火控战术模式: ForceBurst（不分远近高 DPS）");
+    }
+  }
   std::unique_ptr<auto_aim::AimCorrector> corrector;
   if (use_corrector) {
     corrector = std::make_unique<auto_aim::AimCorrector>(config_path);
@@ -524,6 +531,14 @@ int main(int argc, char * argv[])
       auto next_tick = std::chrono::steady_clock::now();
       auto last_plan_report = next_tick;
       auto last_plan_tick = std::chrono::steady_clock::time_point{};
+
+      struct MuzzlePoseSample
+      {
+        uint64_t ts_ns = 0;
+        Eigen::Vector3d ypr{0, 0, 0};
+        Eigen::Vector3d origin{0, 0, 0};
+      };
+      std::deque<MuzzlePoseSample> muzzle_hist;
 
       while (!quit.load(std::memory_order_relaxed)) {
         const auto tick_start = std::chrono::steady_clock::now();
@@ -699,6 +714,10 @@ int main(int argc, char * argv[])
           }
 
           const double t_sec = static_cast<double>(est_sim_ts_ns) * 1e-9;
+          if (muzzle_hist.empty() || est_sim_ts_ns > muzzle_hist.back().ts_ns) {
+            muzzle_hist.push_back({est_sim_ts_ns, muzzle_ypr, muzzle_origin});
+            if (muzzle_hist.size() > 32) muzzle_hist.pop_front();
+          }
           const bool do_reset = reset_metrics_req.exchange(false, std::memory_order_acq_rel);
           if (do_reset) {
             metrics.reset();
@@ -709,6 +728,36 @@ int main(int argc, char * argv[])
             if (has_sim_rt) sim_fire_tracker.reset_to(sim_rt);
           }
           const int sim_new_shots = (has_sim_rt && !do_reset) ? sim_fire_tracker.step(sim_rt) : 0;
+
+          // 按仿真器真实发射帧时间戳 sim_rt.timestamp_ns 插值出膛时刻炮口姿态，消除虚拟弹丸 0~15 ms 相位滞后
+          double fire_t_sec = -1.0;
+          Eigen::Vector3d fire_ypr = muzzle_ypr;
+          Eigen::Vector3d fire_origin = muzzle_origin;
+          if (sim_new_shots > 0 && has_sim_rt && sim_rt.timestamp_ns > 0 && !muzzle_hist.empty()) {
+            const uint64_t fts = sim_rt.timestamp_ns;
+            if (fts <= est_sim_ts_ns && (est_sim_ts_ns - fts) <= 100000000ULL) {
+              fire_t_sec = static_cast<double>(fts) * 1e-9;
+              if (fts <= muzzle_hist.front().ts_ns) {
+                fire_ypr = muzzle_hist.front().ypr;
+                fire_origin = muzzle_hist.front().origin;
+              } else {
+                for (size_t hi = 1; hi < muzzle_hist.size(); ++hi) {
+                  if (muzzle_hist[hi].ts_ns >= fts) {
+                    const auto & p0 = muzzle_hist[hi - 1];
+                    const auto & p1 = muzzle_hist[hi];
+                    const double span = static_cast<double>(p1.ts_ns - p0.ts_ns);
+                    const double a =
+                      (span > 1.0) ? std::clamp(static_cast<double>(fts - p0.ts_ns) / span, 0.0, 1.0) : 1.0;
+                    fire_ypr[0] = tools::limit_rad(p0.ypr[0] + a * tools::limit_rad(p1.ypr[0] - p0.ypr[0]));
+                    fire_ypr[1] = p0.ypr[1] + a * (p1.ypr[1] - p0.ypr[1]);
+                    fire_ypr[2] = tools::limit_rad(p0.ypr[2] + a * tools::limit_rad(p1.ypr[2] - p0.ypr[2]));
+                    fire_origin = p0.origin + a * (p1.origin - p0.origin);
+                    break;
+                  }
+                }
+              }
+            }
+          }
 
           if (corrector && sim_new_shots > 0) {
             // 实机同源：发射反馈时刻用 runtime_state 自带的发射帧时间戳 sim_rt.timestamp_ns
@@ -733,7 +782,9 @@ int main(int argc, char * argv[])
           auto msnap = metrics.update(
             t_sec, muzzle_ypr, active_control, recon_ref_yaw, recon_ref_pitch, active_fire,
             bullet_speed, sim_plates, muzzle_origin, self_vel, &recon_fired_sid,
-            has_sim_rt ? sim_new_shots : -1);
+            has_sim_rt ? sim_new_shots : -1, fire_t_sec,
+            (fire_t_sec >= 0.0) ? &fire_ypr : nullptr,
+            (fire_t_sec >= 0.0) ? &fire_origin : nullptr);
 
           std::vector<io::talos::GroundTruthRobot> gt_robots;
           Eigen::Vector3d live_odom = camera.gimbal_in_world();
@@ -741,12 +792,15 @@ int main(int argc, char * argv[])
           const bool has_gt = camera.client().peek_ground_truth(gt_robots);
           tools::SimMetricsSnapshot gsnap{};
           uint64_t gt_fired_sid = 0;
+          std::vector<tools::SimArmorPlate> gt_plates;
           if (has_gt) {
-            auto gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
+            gt_plates = build_gt_plates(gt_robots, live_odom, sim_plates);
             gsnap = gt_metrics.update(
               t_sec, muzzle_ypr, active_control, plan.ref_yaw, plan.ref_pitch, active_fire,
               bullet_speed, gt_plates, muzzle_origin, self_vel, &gt_fired_sid,
-              has_sim_rt ? sim_new_shots : -1);
+              has_sim_rt ? sim_new_shots : -1, fire_t_sec,
+              (fire_t_sec >= 0.0) ? &fire_ypr : nullptr,
+              (fire_t_sec >= 0.0) ? &fire_origin : nullptr);
           }
 
           if (shot_dump_csv.is_open()) {
@@ -828,6 +882,17 @@ int main(int argc, char * argv[])
             view.sim_hits = gsnap.hits;
             view.sim_resolved_shots = gsnap.resolved;
             view.sim_hit_rate = gsnap.hit_rate;
+          }
+          if (!gt_plates.empty()) {
+            view.has_gt_target = true;
+            Eigen::Vector3d gt_c = Eigen::Vector3d::Zero();
+            view.gt_armors.reserve(gt_plates.size());
+            for (const auto & gp : gt_plates) {
+              gt_c += gp.center;
+              view.gt_armors.push_back({gp.center.x(), gp.center.y(), gp.center.z(), gp.yaw});
+            }
+            gt_c /= static_cast<double>(gt_plates.size());
+            view.gt_target_center = {gt_c.x(), gt_c.y(), gt_c.z()};
           }
           view.bullets = msnap.bullets;
           view.hit_events.clear();
@@ -1223,6 +1288,17 @@ int main(int argc, char * argv[])
       gsnap = gt_metrics.update(
         t_sec, muzzle_ypr, active_control, command.yaw, command.pitch, active_fire, bullet_speed,
         gt_plates, muzzle_origin, self_vel, nullptr, has_sim_rt ? sim_new_shots : -1);
+      if (!gt_plates.empty()) {
+        view.has_gt_target = true;
+        Eigen::Vector3d gt_c = Eigen::Vector3d::Zero();
+        view.gt_armors.reserve(gt_plates.size());
+        for (const auto & gp : gt_plates) {
+          gt_c += gp.center;
+          view.gt_armors.push_back({gp.center.x(), gp.center.y(), gp.center.z(), gp.yaw});
+        }
+        gt_c /= static_cast<double>(gt_plates.size());
+        view.gt_target_center = {gt_c.x(), gt_c.y(), gt_c.z()};
+      }
     }
 
     view.command_yaw = command.yaw;

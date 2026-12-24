@@ -2,7 +2,7 @@
 
 > 面向 **RoboMaster 2027 赛季** 的视觉/自瞄代码库（基于 `sp_vision_25` @ `bd9f5e7`）。
 > 目标：**按 2027 规则做最小、可控、可验证的改动**，保持高信噪比与上游可对比性。
-> 最后整理：2026-11-25。标注“待确认”的内容不要擅自实现。
+> 最后整理：2026-12-19。标注“待确认”的内容不要擅自实现。
 
 ## 1. 速查与文档导航
 
@@ -16,7 +16,7 @@
 **延伸文档（按需查阅，不要把细节堆回本文件）：**
 - 完整历史变更流水账：[`docs/CHANGELOG.md`](docs/CHANGELOG.md)（后续详细变更统一记在这里）
 - 2027 规则 §5.2、通信协议与经济/火控推导：[`docs/rules_2027_notes.md`](docs/rules_2027_notes.md)
-- 已知问题与演进设计（KI-001~KI-004）：[`docs/known_issues.md`](docs/known_issues.md)
+- 已知问题与演进设计（KI-001~KI-006）：[`docs/known_issues.md`](docs/known_issues.md)
 - 短期实施路线图：[`ROADMAP.md`](ROADMAP.md)
 - 串口协议与扩展草案：[`docs/gimbal_serial_protocol.md`](docs/gimbal_serial_protocol.md)
 - 弹道闭环（AimCorrector）状态与交接：[`docs/ballistic_closed_loop_status.md`](docs/ballistic_closed_loop_status.md)
@@ -70,6 +70,7 @@
 ./scripts/build.sh real            # 编译 standard_mpc / replay_standard / camera_web_test / real_gimbal_sysid
 ./scripts/run_tests.sh --build     # 编译并运行全部 5 项离线单测（改动 C++ 后必跑）
 ./scripts/run_sim.sh               # 启动 daedalus 仿真 + sim_standard（WebViewer :8090）
+./scripts/sim_eval_run.sh          # 无人值守仿真评估（自动启停 + 抓遥测摘要与标注关键帧，A/B 调参用）
 ./scripts/run_standard.sh          # 实机安全调试（默认 --no-fire --web；--sync-record=auto 可同步录包）
 ./scripts/deploy_orin.sh --build   # 同步代码到三号步兵 Orin NX 并远程编译
 ```

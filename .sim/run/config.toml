@@ -62,7 +62,7 @@ yaw_acceleration = 20.0          # rad/s^2 - constant yaw acceleration (需 >= �
 # 2阶谐波变速小陀螺 (w_min=2.8, 80W 最优曲线: w in [2.83, 7.02] rad/s, a_max=15.08 rad/s^2)
 # 设 spin_f0 = 0.0 即可切回上面的恒定 rotation_speed
 spin_w0 = 4.92
-spin_f0 = 0.0
+spin_f0 = 0.57
 spin_b1 = 0.00
 spin_a2 = 1.91
 spin_b2 = -0.85
