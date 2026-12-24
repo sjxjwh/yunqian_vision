@@ -683,8 +683,18 @@ bool Planner::check_ballistic_hit(
       out_diag->sigma_y_m = best_sig_y;
       out_diag->sigma_z_m = best_sig_z;
     }
-    const double hyst_thresh = last_prob_fire_ ? std::max(0.35, eff_thresh - 0.06) : eff_thresh;
-    const bool fire_ok = has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= hyst_thresh);
+    const double hyst_thresh = last_prob_fire_ ? std::max(0.35, eff_thresh - 0.09) : eff_thresh;
+    bool fire_ok = has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= hyst_thresh);
+    if (fire_ok) {
+      fire_hold_cnt_ = 2;
+    } else if (
+      fire_hold_cnt_ > 0 && has_near_hit && (near_cos_inc >= cos_max_inc) &&
+      (p_hit >= std::max(0.30, eff_thresh - 0.18))) {
+      --fire_hold_cnt_;
+      fire_ok = true;
+    } else {
+      fire_hold_cnt_ = 0;
+    }
     last_prob_fire_ = fire_ok;
     return fire_ok;
   }
@@ -1001,7 +1011,7 @@ Plan Planner::plan_impl(
           std::clamp(tools::limit_rad((*gimbal_yp)[0] - prev_gimbal_yp_[0]) / g_dt, -12.0, 12.0);
         const double raw_vp =
           std::clamp(((*gimbal_yp)[1] - prev_gimbal_yp_[1]) / g_dt, -8.0, 8.0);
-        const double alpha_v = 1.0 - std::exp(-2.0 * M_PI * 12.0 * g_dt);
+        const double alpha_v = 1.0 - std::exp(-2.0 * M_PI * 6.0 * g_dt);
         gimbal_vel_filt_[0] += alpha_v * (raw_vy - gimbal_vel_filt_[0]);
         gimbal_vel_filt_[1] += alpha_v * (raw_vp - gimbal_vel_filt_[1]);
       } else {
@@ -1012,8 +1022,30 @@ Plan Planner::plan_impl(
     prev_gimbal_t_ = now_t;
     has_prev_gimbal_ = true;
 
-    const double lead_dy = std::clamp(gimbal_vel_filt_[0] * fire_latency_s_, -0.10, 0.10);
-    const double lead_dp = std::clamp(gimbal_vel_filt_[1] * fire_latency_s_, -0.08, 0.08);
+    const int lat_idx =
+      std::clamp(now_idx + static_cast<int>(std::lround(fire_latency_s_ / DT)), 0, HORIZON - 1);
+    const double sol_yaw_lat = tools::limit_rad(
+      (use_yaw_plant_ ? yaw_solver_->work->x(0, lat_idx)
+                      : (yaw_solver_->work->x(0, lat_idx) * kPosScale)) + yaw0);
+    const double sol_pitch_lat = use_pitch_plant_
+                                   ? pitch_solver_->work->x(0, lat_idx)
+                                   : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale);
+
+    double lead_dy = std::clamp(gimbal_vel_filt_[0] * fire_latency_s_, -0.10, 0.10);
+    double lead_dp = std::clamp(gimbal_vel_filt_[1] * fire_latency_s_, -0.08, 0.08);
+    // 防止长 fire_latency_s_ 下恒速外推越过 MPC 闭环规划位置（消除换板入窗 30-40ms 假断火与震动放大）
+    const double to_sol_y = tools::limit_rad(sol_yaw_lat - (*gimbal_yp)[0]);
+    if (lead_dy * to_sol_y > 0.0) {
+      if (std::abs(lead_dy) > std::abs(to_sol_y)) lead_dy = to_sol_y;
+    } else {
+      lead_dy = std::clamp(lead_dy, -0.008, 0.008);
+    }
+    const double to_sol_p = sol_pitch_lat - (*gimbal_yp)[1];
+    if (lead_dp * to_sol_p > 0.0) {
+      if (std::abs(lead_dp) > std::abs(to_sol_p)) lead_dp = to_sol_p;
+    } else {
+      lead_dp = std::clamp(lead_dp, -0.006, 0.006);
+    }
     // 扣除静态零偏后得到炮口在世界系的真实出膛弹道方向
     const double y_off = yaw_offset_.load(std::memory_order_relaxed);
     const double p_off = pitch_offset_.load(std::memory_order_relaxed);

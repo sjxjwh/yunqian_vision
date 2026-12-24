@@ -42,13 +42,13 @@ use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧
 use_adaptive_spin_q: true # 门控自适应角加速度过程噪声
 
 #####-----aimer参数-----#####
-yaw_offset: 1.5           # degree（正反转均向运动反方向滞后 -> 静态零偏 +1.5° 本身准确，滞后源于 fire_latency_s）
-pitch_offset: 0.7         # degree（二分标定：0.0° 旋转靶打低 / +1.5° 过顶 -> 取中点 +0.7°）
+yaw_offset: 0.8           # degree（4m 静止靶 1.5° 偏左 -> 向右回调至 +0.8°）
+pitch_offset: 0.9         # degree（4m 静止靶 1.5° 偏上 -> 向下回调至 +0.9°）
 comming_angle: 55         # degree
 leaving_angle: 20         # degree
 decision_speed: 7         # rad/s
-high_speed_delay_time: 0.012 # s（实测 2ms 滞后 30ms、25ms 超前 20ms -> 取零相位中点 12 ms）
-low_speed_delay_time: 0.012  # s planner use this value
+high_speed_delay_time: 0.040 # s（补齐完整物理链路延迟：相机/IMU 采集传输 T_cam + 串口下发 + 云台伺服响应 ≈ 40ms）
+low_speed_delay_time: 0.040  # s planner use this value
 
 #####-----shooter参数-----#####
 first_tolerance: 3        # 近距离射击容差，degree
@@ -85,7 +85,7 @@ pitch_up_positive: true   # SP 协议 pitch 抬头为正，与 betarobot_all_rud
 pitch_min_deg: -12.5      # 对齐 robot_def.h PITCH_POS_LIMIT_MIN (-0.218 rad ≈ -12.49°)
 pitch_max_deg: 29.9       # 对齐 robot_def.h PITCH_POS_LIMIT_MAX (+0.522 rad ≈ +29.91°)
 use_euler_q: false        # 电控直接发送上 pitch 末端 ENU 四元数（含基座 roll）
-camera_latency_ms: 0.0    # 非负约束：海康取图延迟与云台 500Hz 双队列/ESKF 延迟基本抵消，0.0ms 为实测非负最优
+camera_latency_ms: 0.0    # ms（实测 20ms 会破坏相机-IMU 时间同步导致 EKF 发散，严格锁死 0.0ms）
 zero_vel_ff: false        # 开启下发速度/加速度前馈（联调排查时可临时置 true）
 yaw_kp: 0
 yaw_kd: 0
@@ -101,7 +101,7 @@ fire_delay_jitter_s: 0.015 # s（实测拨盘相位抖动）
 fire_thresh: 0.0035
 fire_margin: 0.65
 max_fire_angle: 30        # degree（收紧至 ±30° 黄金正对窗，切掉换板初期/离开边缘废弹）
-fire_prob_thresh: 0.65    # Layer 2 物理不确定度概率火控（避开 0.74 碎窗，保持单板连续窗）
+fire_prob_thresh: 0.58    # Layer 2 物理不确定度概率火控（匹配 fire_delay_jitter_s=15ms，避免摩擦轮震动收窄/漏窗）
 fire_prob_thresh_far: 0.72 # 远距平滑收紧阈值
 fire_prob_dist_near: 3.5
 fire_prob_dist_far: 5.5
