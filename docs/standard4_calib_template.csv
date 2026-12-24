@@ -1,0 +1,15 @@
+# 四号步兵多距离静止靶标定采集表（ENU: +X前 +Y左 +Z上, pitch抬头为正, yaw左转为正）
+# 字段说明:
+#   distance_m       : 相机 PnP 测得的水平距离 (m)
+#   target_z_m       : 目标相对云台 pitch 轴高度 (m，留空默认 0.0)
+#   v_cfg_mps        : 当前配置弹速 (m/s，标定全程建议固定不动，明天初始值 19.3)
+#   yaw_offset_deg   : 当前设置的 yaw_offset (deg)
+#   pitch_offset_deg : 当前设置的 pitch_offset (deg)
+#   hit_err_y_cm     : 平均落点偏左为正/偏右为负 (cm，已打中中心则填 0 或留空)
+#   hit_err_z_cm     : 平均落点偏上为正/偏下为负 (cm，已打中中心则填 0 或留空)
+#   shots            : 该距离有效样本发数 (默认 5，用作加权最小二乘权重)
+distance_m,target_z_m,v_cfg_mps,yaw_offset_deg,pitch_offset_deg,hit_err_y_cm,hit_err_z_cm,shots
+# 1.8,0.0,19.3,0.0,0.0,0.0,0.0,5
+# 3.0,0.0,19.3,0.0,0.0,0.0,0.0,5
+# 4.0,0.0,19.3,0.0,0.0,0.0,0.0,5
+# 6.0,0.0,19.3,0.0,0.0,0.0,0.0,5
