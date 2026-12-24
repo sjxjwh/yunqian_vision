@@ -226,6 +226,8 @@ private:
   bool use_yaw_plant_ = false;
   bool use_pitch_plant_ = false;
   bool has_prev_gimbal_ = false;
+  mutable bool last_prob_fire_ = false;        // 概率火控轻量滞回状态（仅抑制窗内单帧毛刺）
+  mutable int fire_hold_cnt_ = 0;              // 震动防抖桥接计数（最多维持 2 帧=20ms，防止摩擦轮抖动切碎开火窗）
   Eigen::Vector2d prev_gimbal_yp_ = Eigen::Vector2d::Zero();
   std::chrono::steady_clock::time_point prev_gimbal_t_{};
   Eigen::Vector2d gimbal_vel_filt_ = Eigen::Vector2d::Zero();
