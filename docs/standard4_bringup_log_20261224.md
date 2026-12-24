@@ -67,10 +67,27 @@
 
 ---
 
-## 3. 后续可继续优化项
+## 3. 静态偏置复盘与次日标定准备（2026-12-25）
+
+1. **偏置来源复盘（`d = 3.90 m` 调出 `+0.8° / +0.9°` 偏大）**：
+   - 同源 IMU 闭环条件下，摩擦轮 `95.5 Hz` 震动引起的 `-0.54°` 稳态俯仰漂移在视觉变换与电控反馈中**一阶相互抵消**（残余仅约 `-0.001°`），不是 `+0.9°` 的主因；且 `95.5 Hz` 在 `100 Hz` 采样下会混叠为 `4.5 Hz` 伪波。
+   - 主要嫌疑项为未标定的 `R_camera2gimbal`（当前为纯理想置换矩阵）、未配置的 `muzzle_z_offset`（每 `1 cm` 对应 `0.147° @ 3.9 m`）及 `t_camera2gimbal.y` 横向符号（`-61.3 mm` 对应 `0.90°`）。
+   - 初速误差 `±0.5 m/s` 仅贡献 `±0.109°`，阻力系数 `±20%` 仅贡献 `±0.026°`。
+2. **次日实车解耦标定计划**：
+   - **弹速初始值调整为 `19.3 m/s`**（待同步更新电控仓 `app_cmd/cmd_reference.c` 中的 `bullet_speed`，本仓 `docs/standard4_calib_template.csv` 与 `tools/fit_static_ballistic.py` 默认模板已同步为 `19.3`）。
+   - 向机械获取 CAD 图纸坐标（以 pitch 轴中心为原点，`+X` 前/`+Y` 左/`+Z` 上）：① 炮口/摩擦轮出口 `(x, y, z)`（确定 `muzzle_z_offset`）；② 相机基准点 `(x, y, z)`（复核 `t_camera2gimbal` 符号，理论设计相机与炮管轴线平行）。
+   - 用可移动靶在 **4 个不同距离（推荐 `1.8 / 3.0 / 4.0 / 6.0 m`）** 填报 `docs/standard4_calib_template.csv`，运行：
+     ```bash
+     python3 tools/fit_static_ballistic.py --csv docs/standard4_calib_template.csv --muzzle-z <CAD高度差_m> --yaml configs/standard4.yaml
+     ```
+     反推有效弹速 `v_eff`、检验残余 `1/d` 偏心项，并获取候选 `R_camera2gimbal` 修正。
+
+---
+
+## 4. 后续可继续优化项
 
 1. **机械与电控治本**：检查摩擦轮动平衡、相机支架刚度与 IMU 减震垫；电控侧可在摩擦轮开启时适当提高 ESKF `GIMBAL_IMU_R_ACC` 抑制 `95.5 Hz` 震动引起的 `-0.54°` 俯仰偏置。
 2. **远近距与高速切板进一步提优**：
-   - 尺测 `muzzle_z_offset`（炮管中心相对 pitch 轴高度差）填入 `configs/standard4.yaml`，在近距（`~2 m`）与远距（`~4 m`）复核高低落点；
+   - 按第 3 节填入 CAD `muzzle_z_offset` 与多距离标定结果，在近距（`~2 m`）与远距（`~6 m`）复核高低落点；
    - 运行 `real_gimbal_sysid` 标定实车不超调峰值角加速度，放开当前保守 `max_yaw_acc: 55.0` 并参考 `sim.yaml` 加入速度权重，压低高速换板 `START` 误差。
 3. **清理临时探针**：待电控合入并完成最终裁判系统 200 血量化验收后，移除 `app_shoot.c` 中的只读 `shoot_lat_probe` 诊断代码。

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "subagent_depth": 1,
+  "agents": {
+    "executor": {
+      "steps": 28
+    },
+    "math-reasoner": {
+      "steps": 6
+    }
+  }
+}
