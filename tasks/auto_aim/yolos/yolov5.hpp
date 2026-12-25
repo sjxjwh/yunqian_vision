@@ -40,6 +40,7 @@ public:
     update_score_threshold();
   }
   void set_vote_frames(int n) override { smoother_.set_frames(n); }
+  void set_external_roi_offset(const cv::Point2f & offset) override { ext_roi_offset_ = offset; }
 
   std::list<Armor> postprocess(
     double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count) override;
@@ -83,6 +84,7 @@ private:
 
   cv::Rect roi_;
   cv::Point2f offset_;
+  cv::Point2f ext_roi_offset_{0.f, 0.f};
   cv::Mat tmp_img_;
 
   Detector detector_;

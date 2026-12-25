@@ -48,8 +48,14 @@ std::list<Armor> YOLO::detect(const cv::Mat & img, const cv::Rect & roi, int fra
   }
 
   cv::Mat crop = img(safe_roi).clone();
-  auto armors = yolo_->detect(crop, frame_count);
   const cv::Point2f offset(static_cast<float>(safe_roi.x), static_cast<float>(safe_roi.y));
+  yolo_->set_external_roi_offset(offset);
+  struct ResetOffset
+  {
+    YOLOBase * y;
+    ~ResetOffset() { y->set_external_roi_offset({0.f, 0.f}); }
+  } reset_guard{yolo_.get()};
+  auto armors = yolo_->detect(crop, frame_count);
   for (auto & armor : armors) {
     for (auto & pt : armor.points) pt += offset;
     armor.center += offset;

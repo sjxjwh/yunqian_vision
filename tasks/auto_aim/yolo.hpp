@@ -21,6 +21,8 @@ public:
   virtual void set_min_confidence(double) {}
   /// 运行时调整：识别平滑帧数（0/1 = 关闭）
   virtual void set_vote_frames(int) {}
+  /// 外部裁剪 ROI 左上角偏移（仅使内部时间平滑在全图坐标系下做 IoU 关联）
+  virtual void set_external_roi_offset(const cv::Point2f &) {}
 };
 
 class YOLO

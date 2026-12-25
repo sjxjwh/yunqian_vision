@@ -302,7 +302,7 @@ std::list<Armor> YOLOV5::parse(
     }
   }
 
-  smoother_.apply(armors);  // 时间平滑（与 NMS 路径一致）
+  smoother_.apply(armors, ext_roi_offset_);  // 时间平滑（全图坐标系 IoU，与 NMS 路径一致）
 
   tmp_img_ = bgr_img;
   for (auto it = armors.begin(); it != armors.end();) {
@@ -449,7 +449,7 @@ std::list<Armor> YOLOV5::parse_nms(
     }
   }
 
-  smoother_.apply(armors);  // 时间平滑：抑制单帧的 蓝/熄灭、号码 抖动
+  smoother_.apply(armors, ext_roi_offset_);  // 时间平滑（全图坐标系 IoU）：抑制单帧的 蓝/熄灭、号码 抖动
 
   tmp_img_ = bgr_img;
   for (auto it = armors.begin(); it != armors.end();) {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "tasks/auto_aim/armor.hpp"
+#include "tasks/auto_aim/armor_smoother.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
 #include "tools/math_tools.hpp"
@@ -311,6 +312,64 @@ bool run_outpost_three_heights_test(const std::string & cfg)
 }
 }  // namespace
 
+bool run_armor_smoother_roi_test()
+{
+  ArmorSmoother smoother(5, 10);
+  const cv::Rect full_box(500, 300, 40, 35);
+  const std::vector<cv::Point2f> full_pts{
+    {500.f, 300.f}, {540.f, 300.f}, {540.f, 335.f}, {500.f, 335.f}};
+  const std::vector<cv::Point2f> rois{{400.f, 200.f}, {460.f, 240.f}, {320.f, 150.f}, {480.f, 260.f}};
+
+  auto make_crop_armor = [&](const cv::Point2f & offset, Color c, ArmorName n) {
+    cv::Rect crop_box(
+      full_box.x - static_cast<int>(offset.x), full_box.y - static_cast<int>(offset.y),
+      full_box.width, full_box.height);
+    std::vector<cv::Point2f> crop_pts;
+    crop_pts.reserve(4);
+    for (const auto & p : full_pts) crop_pts.push_back(p - offset);
+    Armor a(0, 4, 0.90f, crop_box, crop_pts);
+    a.color = c;
+    a.name = n;
+    a.type = ArmorType::small;
+    return a;
+  };
+
+  for (size_t i = 0; i < rois.size(); ++i) {
+    const bool flicker = (i == 3);
+    Armor a = make_crop_armor(
+      rois[i], flicker ? Color::extinguish : Color::red,
+      flicker ? ArmorName::not_armor : ArmorName::three);
+    const cv::Rect crop_box_before = a.box;
+    std::list<Armor> armors{a};
+    smoother.apply(armors, rois[i]);
+    const auto & out = armors.front();
+    if (out.box != crop_box_before) {
+      fmt::print("[FAIL] ArmorSmoother modified a.box in-place\n");
+      return false;
+    }
+    if (out.color != Color::red || out.name != ArmorName::three) {
+      fmt::print(
+        "[FAIL] ArmorSmoother ROI 移动后第 {} 帧平滑失败: color={} name={}\n", i,
+        static_cast<int>(out.color), static_cast<int>(out.name));
+      return false;
+    }
+  }
+
+  // 同时校验 Armor ROI 构造函数对 box 与 points/center 一致加偏移
+  const cv::Point2f static_off(120.f, 80.f);
+  Armor roi_armor(0, 4, 0.90f, cv::Rect(10, 20, 40, 35),
+                  {{10.f, 20.f}, {50.f, 20.f}, {50.f, 55.f}, {10.f, 55.f}}, static_off);
+  if (roi_armor.box != cv::Rect(130, 100, 40, 35)) {
+    fmt::print(
+      "[FAIL] Armor ROI 构造函数未平移 box: got ({},{},{}x{})\n", roi_armor.box.x,
+      roi_armor.box.y, roi_armor.box.width, roi_armor.box.height);
+    return false;
+  }
+
+  fmt::print("[ArmorSmootherROI] PASS (moving focus_roi + static ROI box offset)\n");
+  return true;
+}
+
 int main(int argc, char ** argv)
 {
   const std::string cfg = (argc > 1) ? argv[1] : "configs/standard3.yaml";
@@ -361,6 +420,9 @@ int main(int argc, char ** argv)
 
   // 4. 三档不等高旋转前哨站（KI-002 回归）
   if (!run_outpost_three_heights_test(cfg)) return 1;
+
+  // 5. 动态 focus_roi 下 ArmorSmoother 全图坐标系 IoU 对齐回归
+  if (!run_armor_smoother_roi_test()) return 1;
 
   fmt::print("ALL UVL + FOCUS_ROI TESTS PASSED!\n");
   return 0;

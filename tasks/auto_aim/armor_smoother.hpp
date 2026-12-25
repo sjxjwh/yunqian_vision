@@ -2,6 +2,7 @@
 #define AUTO_AIM__ARMOR_SMOOTHER_HPP
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <list>
 #include <map>
@@ -33,18 +34,24 @@ public:
     if (n <= 1) slots_.clear();
   }
 
-  void apply(std::list<Armor> & armors)
+  /// coord_offset：当检测框处于动态/外部裁剪 ROI 局部坐标系时传入 ROI 左上角偏移，
+  /// 确保 IoU 关联与历史槽位始终在全图坐标系下对齐（不原地修改 a.box）。
+  void apply(std::list<Armor> & armors, const cv::Point2f & coord_offset = {0.f, 0.f})
   {
     if (!enabled()) return;
     ++tick_;
 
+    const int ox = static_cast<int>(std::lround(coord_offset.x));
+    const int oy = static_cast<int>(std::lround(coord_offset.y));
+
     for (auto & a : armors) {
-      Slot * s = match(a);
+      const cv::Rect full_box(a.box.x + ox, a.box.y + oy, a.box.width, a.box.height);
+      Slot * s = match(full_box);
       if (!s) {
         slots_.emplace_back();
         s = &slots_.back();
       }
-      s->box = a.box;
+      s->box = full_box;
       s->last_seen = tick_;
       s->hist.emplace_back(a.color, a.name);
       while (static_cast<int>(s->hist.size()) > vote_frames_) s->hist.pop_front();
@@ -83,13 +90,13 @@ private:
     return inter / (double(a.width) * a.height + double(b.width) * b.height - inter);
   }
 
-  Slot * match(const Armor & a)
+  Slot * match(const cv::Rect & box)
   {
     Slot * best = nullptr;
     double best_iou = 0.4;  // 关联阈值，太小会串目标，太大跟不上抖动
     for (auto & s : slots_) {
       if (tick_ - s.last_seen > max_miss_) continue;
-      const double v = iou(a.box, s.box);
+      const double v = iou(box, s.box);
       if (v > best_iou) {
         best_iou = v;
         best = &s;

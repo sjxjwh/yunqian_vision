@@ -164,6 +164,10 @@ target_link_libraries(aim_corrector_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARG
 add_executable(uvl_tracker_test tests/uvl_tracker_test.cpp)
 target_link_libraries(uvl_tracker_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)
 
+# 离线 EKF 一致性（先验 NIS / NEES / 白化创新自相关）与 UVL+DiffMeasure 对照审计工具。
+add_executable(ekf_consistency_audit tests/ekf_consistency_audit.cpp)
+target_link_libraries(ekf_consistency_audit ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)
+
 # 跑打弹道、底盘速度/roll 融合与 3D 开火窗口闭环单元测试（不依赖相机 SDK）。
 add_executable(shoot_on_move_test tests/shoot_on_move_test.cpp)
 target_link_libraries(shoot_on_move_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim sim_io tools)
@@ -195,6 +199,7 @@ target_link_libraries(camera_web_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET}
 if(TBB_LIBRARY)
   target_link_libraries(aim_corrector_test ${TBB_LIBRARY})
   target_link_libraries(uvl_tracker_test ${TBB_LIBRARY})
+  target_link_libraries(ekf_consistency_audit ${TBB_LIBRARY})
   target_link_libraries(shoot_on_move_test ${TBB_LIBRARY})
   target_link_libraries(fire_prob_test ${TBB_LIBRARY})
   target_link_libraries(spin_curve_opt ${TBB_LIBRARY})

@@ -81,6 +81,9 @@ public:
   // 抗变速小陀螺自适应过程噪声（0=关闭，1=门控 Adaptive Q，2=残差投影分轴自适应 Q / IAE）
   void set_adaptive_spin_mode(int mode) { adaptive_spin_mode_ = mode; }
   int adaptive_spin_mode() const { return adaptive_spin_mode_; }
+  // 可选开关：是否启用 UVL 单板深度差观测（默认开启；仅用于离线审计 A/B 对照）
+  void set_use_uvl_diff_measure(bool enable) { use_uvl_diff_measure_ = enable; }
+  bool use_uvl_diff_measure() const { return use_uvl_diff_measure_; }
   void set_alpha_lookahead_gain(double gain) { alpha_lookahead_gain_ = gain; }
   void set_adaptive_q_params(double iae_gain, double q_xy_max, double q_w_max, double ou_lambda)
   {
@@ -108,6 +111,7 @@ private:
   int update_count_ = 0;
 
   bool is_switch_ = false, is_converged_ = false;
+  bool use_uvl_diff_measure_ = true;
   int adaptive_spin_mode_ = 0;
   double alpha_lookahead_gain_ = 0.0;
   double prev_w_ = 0.0;

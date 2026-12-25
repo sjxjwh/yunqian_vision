@@ -520,7 +520,9 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
 
   bool use_diff = false;
   double depth_diff_obs = 0.0;
-  if (matched.size() == 1 && solver.armor_lightbar_depth_diff(*matched[0].second, depth_diff_obs)) {
+  if (
+    use_uvl_diff_measure_ && matched.size() == 1 &&
+    solver.armor_lightbar_depth_diff(*matched[0].second, depth_diff_obs)) {
     use_diff = true;
   }
 
