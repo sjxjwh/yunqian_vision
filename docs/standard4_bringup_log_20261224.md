@@ -67,20 +67,21 @@
 
 ---
 
-## 3. 静态偏置复盘与次日标定准备（2026-12-25）
+## 3. 静态偏置复盘与几何核对记录（2026-12-25 更新）
 
 1. **偏置来源复盘（`d = 3.90 m` 调出 `+0.8° / +0.9°` 偏大）**：
    - 同源 IMU 闭环条件下，摩擦轮 `95.5 Hz` 震动引起的 `-0.54°` 稳态俯仰漂移在视觉变换与电控反馈中**一阶相互抵消**（残余仅约 `-0.001°`），不是 `+0.9°` 的主因；且 `95.5 Hz` 在 `100 Hz` 采样下会混叠为 `4.5 Hz` 伪波。
-   - 主要嫌疑项为未标定的 `R_camera2gimbal`（当前为纯理想置换矩阵）、未配置的 `muzzle_z_offset`（每 `1 cm` 对应 `0.147° @ 3.9 m`）及 `t_camera2gimbal.y` 横向符号（`-61.3 mm` 对应 `0.90°`）。
-   - 初速误差 `±0.5 m/s` 仅贡献 `±0.109°`，阻力系数 `±20%` 仅贡献 `±0.026°`。
-2. **次日实车解耦标定计划**：
+   - **SW 几何与官方手册核对（2026-12-25 已确认）**：
+     - 机械 SW 测得 Pitch `基准轴2` 至 17mm 测速模块瞄准器最高点垂直距离为 `25.2 mm`；对照《RoboMaster 2027 机器人制作规范手册 V1.0.0》`图 3-26`（总高 `42.40 mm`）与 `附录 1`（底面至枪管孔中心 `17.20 mm`），测速模块孔中心至最高点恰为 `42.40 - 17.20 = 25.20 mm`，且机械确认枪管与摩擦轮同轴线 → **`muzzle_z_offset = 0.0 m`**（已显式写入 `configs/standard4.yaml`），彻底排除出膛偏心视差嫌疑；
+     - 相机位于枪管右侧（云台系 `-Y`），与 `t_camera2gimbal: [0.1536, -0.061325, 0.0097]` 符号一致（无反号）；相机测量基准为镜头最前面中心点，与光心仅存在 `+X` 轴向差异（约 `15~30 mm`，折算重力下坠 `< 0.02°` 可忽略，对 `Y/Z` 无视差影响）。
+   - 综上，剩余静态偏置主因聚焦为**真实弹速误差**与未标定的 **`R_camera2gimbal` 相机安装倾角**（初速误差 `±0.5 m/s` 贡献 `±0.109°`，阻力系数 `±20%` 仅贡献 `±0.026°`）。
+2. **待场测多距离解耦标定计划**：
    - **弹速初始值调整为 `19.3 m/s`**（待同步更新电控仓 `app_cmd/cmd_reference.c` 中的 `bullet_speed`，本仓 `docs/standard4_calib_template.csv` 与 `tools/fit_static_ballistic.py` 默认模板已同步为 `19.3`）。
-   - 向机械获取 CAD 图纸坐标（以 pitch 轴中心为原点，`+X` 前/`+Y` 左/`+Z` 上）：① 炮口/摩擦轮出口 `(x, y, z)`（确定 `muzzle_z_offset`）；② 相机基准点 `(x, y, z)`（复核 `t_camera2gimbal` 符号，理论设计相机与炮管轴线平行）。
-   - 用可移动靶在 **4 个不同距离（推荐 `1.8 / 3.0 / 4.0 / 6.0 m`）** 填报 `docs/standard4_calib_template.csv`，运行：
+   - 待具备场地条件后，用可移动靶在 **4 个不同距离（推荐 `1.8 / 3.0 / 4.0 / 6.0 m`）** 填报 `docs/standard4_calib_template.csv`，运行：
      ```bash
-     python3 tools/fit_static_ballistic.py --csv docs/standard4_calib_template.csv --muzzle-z <CAD高度差_m> --yaml configs/standard4.yaml
+     python3 tools/fit_static_ballistic.py --csv docs/standard4_calib_template.csv --muzzle-z 0.0 --yaml configs/standard4.yaml
      ```
-     反推有效弹速 `v_eff`、检验残余 `1/d` 偏心项，并获取候选 `R_camera2gimbal` 修正。
+     反推有效弹速 `v_eff`、检验残余 `1/d` 项，并获取候选 `R_camera2gimbal` 修正。
 
 ---
 

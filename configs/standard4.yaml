@@ -93,6 +93,7 @@ pitch_kp: 0
 pitch_kd: 0
 
 #####-----planner-----#####
+muzzle_z_offset: 0.0      # m（SW 测 Pitch 轴至 17mm 测速模块最高点 25.2mm，手册图 3-26/附录 1：42.40-17.20=25.20mm -> 枪管与 Pitch 轴同心）
 air_k: 0.02043            # 17mm 弹丸二维耦合二次空气阻力系数 (m^-1)
 gun_sigma_yaw_deg: 0.20   # 5m 静止散布单板内 (3σ <= 67.5mm)
 gun_sigma_pitch_deg: 0.20
