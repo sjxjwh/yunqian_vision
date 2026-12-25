@@ -209,6 +209,7 @@ SimMetricsSnapshot SimMetrics::update(
       remaining.push_back(b);
       continue;
     }
+    const double prev_dt = std::max(0.0, b.last_t - b.t0);
     Eigen::Vector3d curr_pos;
     if (air_k_ <= 0.0) {
       // 惯性世界系弹丸位移减去自身云台原点位移 self_vel * step_total
@@ -277,17 +278,21 @@ SimMetricsSnapshot SimMetrics::update(
     if (hit && (!blocked_by_body || best_alpha <= body_alpha + 1e-4)) {
       hits_++;
       resolved_++;
+      const double hit_alpha = std::clamp(best_alpha, 0.0, 1.0);
+      const double hit_ft = prev_dt + hit_alpha * (dt - prev_dt);
       const Eigen::Vector3d hit_pos = b.prev_pos + best_alpha * (curr_pos - b.prev_pos);
       recent_hits_.push_back(
         {next_hit_id_++, t_sec, hit_pos.x(), hit_pos.y(), hit_pos.z(), best_armor_id});
       resolved_this_step.push_back(
-        {b.id, 1, dt, best_hit_info.y_norm, best_hit_info.z_norm, best_hit_info.cos_inc, true});
+        {b.id, 1, hit_ft, best_hit_info.y_norm, best_hit_info.z_norm, best_hit_info.cos_inc, true});
       continue;
     }
     if (blocked_by_body) {
       resolved_++;
+      const double block_alpha = std::clamp(body_alpha, 0.0, 1.0);
+      const double block_ft = prev_dt + block_alpha * (dt - prev_dt);
       resolved_this_step.push_back(
-        {b.id, -1, dt, b.cross_y_norm, b.cross_z_norm, b.cross_cos_inc, b.has_plane_cross});
+        {b.id, -1, block_ft, b.cross_y_norm, b.cross_z_norm, b.cross_cos_inc, b.has_plane_cross});
       continue;
     }
 

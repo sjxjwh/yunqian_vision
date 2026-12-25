@@ -47,6 +47,7 @@ struct FireDiagnostics
   double sigma_y_m = 0.0;       // 投影至装甲板横向的总等效标准差 (m)
   double sigma_y_ekf_m = 0.0;   // 其中仅由 EKF 协方差 J_x*P*J_x^T 贡献的横向标准差 (m)
   double sigma_z_m = 0.0;       // 投影至装甲板纵向的总等效标准差 (m)
+  double pred_fire_yaw_world = 0.0; // 计算 hit_y_norm 使用的世界系发射 yaw (rad)
   bool geo_ok = false;          // 三轴诊断：纯几何可达（不看协方差/概率门控）
   bool conf_ok = false;         // 三轴诊断：条件概率门控通过
 };

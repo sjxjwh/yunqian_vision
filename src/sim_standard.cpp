@@ -313,6 +313,8 @@ int main(int argc, char * argv[])
     double q_w_adap = 0.0;
     double lambda_xy = 0.0;
     double lambda_w = 0.0;
+    double actual_fire_yaw_world = 0.0;
+    double self_spin = 0.0;
     Eigen::Vector2d gt_dxy = Eigen::Vector2d::Zero();
     bool has_recon = false;
     bool has_gt = false;
@@ -340,7 +342,8 @@ int main(int argc, char * argv[])
            "target_w,target_v_tan,self_speed,self_roll,"
            "ekf_sig_phase,ekf_sig_pos,ekf_sig_r,jumped,"
            "yaw_err_deg,pitch_err_deg,muzzle_yaw_vel,muzzle_pitch_vel,gt_dx,gt_dy,"
-           "p_phys,sigma_y_m,sigma_z_m,sigma_y_ekf_m,q_xy_adap,q_w_adap,lambda_xy,lambda_w\n";
+           "p_phys,sigma_y_m,sigma_z_m,sigma_y_ekf_m,q_xy_adap,q_w_adap,lambda_xy,lambda_w,"
+           "pred_fire_yaw_world,actual_fire_yaw_world,fire_yaw_err_mrad,self_spin\n";
       tools::logger()->info("[Sim] 逐发归因日志写入 {}", dump_shots_path);
     } else {
       tools::logger()->warn("[Sim] 无法打开逐发归因 CSV：{}", dump_shots_path);
@@ -370,7 +373,11 @@ int main(int argc, char * argv[])
                   << ',' << rec.gt_dxy.y() << ',' << rec.diag.p_phys << ',' << rec.diag.sigma_y_m
                   << ',' << rec.diag.sigma_z_m << ',' << rec.diag.sigma_y_ekf_m << ','
                   << rec.q_xy_adap << ',' << rec.q_w_adap << ',' << rec.lambda_xy << ','
-                  << rec.lambda_w << '\n';
+                  << rec.lambda_w << ',' << rec.diag.pred_fire_yaw_world << ','
+                  << rec.actual_fire_yaw_world << ','
+                  << tools::limit_rad(rec.actual_fire_yaw_world - rec.diag.pred_fire_yaw_world) *
+                       1000.0
+                  << ',' << rec.self_spin << '\n';
     shot_dump_csv.flush();
     pending_dumps.erase(it);
   };
@@ -940,6 +947,10 @@ int main(int argc, char * argv[])
                 rec.lambda_w = opt_target->last_lambda_w();
               }
               rec.gt_dxy = last_gt_dxy;
+              const bool used_fire_ypr =
+                (fire_t_sec >= 0.0 && fire_t_sec <= t_sec && (t_sec - fire_t_sec) <= 0.1);
+              rec.actual_fire_yaw_world = used_fire_ypr ? fire_ypr[0] : muzzle_ypr[0];
+              rec.self_spin = chassis_wz;
               pending_dumps.emplace(did, rec);
               recon_sid_to_dump[recon_fired_sid] = did;
               gt_sid_to_dump[gt_fired_sid] = did;

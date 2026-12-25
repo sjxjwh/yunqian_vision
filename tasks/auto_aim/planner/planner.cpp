@@ -1431,6 +1431,7 @@ Plan Planner::plan_impl(
     const double sr = std::sin(active_self_motion_.roll);
     const double shot_yaw = tools::limit_rad((*gimbal_yp)[0] + lead_dy - (y_off * cr - p_off * sr));
     const double shot_pitch = (*gimbal_yp)[1] + lead_dp + (p_off * cr + y_off * sr);
+    plan.diag.pred_fire_yaw_world = shot_yaw;
     plan.diag.yaw_err = tools::limit_rad((*gimbal_yp)[0] - now_aim_yaw);
     plan.diag.pitch_err = (*gimbal_yp)[1] - now_aim_pitch;
     plan.fire =
@@ -1469,6 +1470,7 @@ Plan Planner::plan_impl(
                             : (pitch0 + pitch_solver_->work->x(0, now_idx) * kPosScale));
     const double planned_yaw = tools::limit_rad(yaw_sol_now + yaw0);
     const double planned_pitch = pitch_sol_now;
+    plan.diag.pred_fire_yaw_world = planned_yaw;
     plan.diag.yaw_err = tools::limit_rad(planned_yaw - now_aim_yaw);
     plan.diag.pitch_err = planned_pitch - now_aim_pitch;
     const bool ballistic_ok = check_ballistic_hit(
