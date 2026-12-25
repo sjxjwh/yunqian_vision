@@ -24,6 +24,8 @@ struct BaseMotionEstimate
 
   Eigen::Quaterniond orientation_WB = Eigen::Quaterniond::Identity();
   Eigen::Vector3d angular_velocity_B = Eigen::Vector3d::Zero();  // rad/s
+  Eigen::Vector3d normal_w = Eigen::Vector3d::UnitZ();           // chassis normal in world frame
+  bool normal_valid = false;
 
   // Error ordering: [dp_W(0..2), dv_W(3..5), da_W(6..8)]
   Eigen::Matrix<double, 9, 9> covariance_pva = Eigen::Matrix<double, 9, 9>::Zero();

@@ -107,6 +107,8 @@ struct SelfMotion
   Eigen::Matrix<double, 6, 6> cov_va = Eigen::Matrix<double, 6, 6>::Zero();  // 误差顺序 [dv_W, da_W]
   double jerk_psd = 120.0;                                     // 连续白噪声 jerk 功率谱密度 (m^2/s^5)
   double acc_tau_s = 0.0;                                      // Singer/OU 加速度相关时间 τ_a (s)，<=0 为纯 Jerk
+  Eigen::Vector3d normal_w = Eigen::Vector3d::UnitZ();         // 底盘法向（世界系，单位向量）
+  bool normal_valid = false;                                   // normal_w 是否有效
 };
 
 struct MotorTNConfig
@@ -133,6 +135,9 @@ public:
   static bool yaw_tn_accel_bounds(
     const MotorTNConfig & c, double alpha_max_cfg, double omega_m_lo, double omega_m_hi,
     double voltage_ratio, double & u_min_out, double & u_max_out);
+  static bool make_disp_process_cov(
+    double q_var, double alpha_z, const Eigen::Vector3d & normal_w, bool normal_valid,
+    Eigen::Matrix3d & Q_disp);
 
   Eigen::Vector4d debug_xyza;
   Planner(const std::string & config_path);
@@ -243,6 +248,7 @@ private:
   FireResidualMLP fire_mlp_;
   double fire_delay_jitter_s_ = 0.005;         // 发弹延迟随机抖动标准差 (s)
   double fire_latency_s_ = 0.0;                // 开火决策到弹丸真正出膛的确定性延迟 (s)，0 表示按"此刻出膛"评估
+  double disp_q_normal_ratio_ = 1.0;           // 车体系法向位移过程噪声缩放比 alpha_z ∈ [1e-3, 1.0]
   double select_tb_max_ = 0.015;               // 选板方向偏置最大预见时间 (s)
   double select_hyst_rad_ = 0.06;              // 选板代价滞回角 (rad)
   bool analytic_zero_phase_switch_ = true;     // 双边零相位平滑器下高速段按 45° 解析切板（无重复提前偏置与滚动迟滞）

@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
 
 #include "tools/base_motion_estimator.hpp"
@@ -140,6 +141,44 @@ int main()
     std::cout << "[PASS] Test 5: Singer/OU T^5 -> T^3 variance bound (0.25s: "
               << std::sqrt(cov_j_far(0, 0)) * 1000.0 << "mm -> "
               << std::sqrt(cov_ou_far(0, 0)) * 1000.0 << "mm)" << std::endl;
+  }
+
+  // Test 6: 安全法向提取（平地/斜坡 15°/纯 yaw 不变/四元数取反不变/非法姿态忽略）
+  {
+    tools::BaseMotionEstimator est;
+    const auto s0 = est.estimate();
+    CHECK(s0.normal_valid);
+    CHECK((s0.normal_w - Eigen::Vector3d::UnitZ()).norm() < 1e-12);
+
+    const double pitch = 15.0 * M_PI / 180.0;
+    const Eigen::Quaterniond q_pitch(Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()));
+    est.set_attitude(q_pitch, Eigen::Vector3d::Zero());
+    const auto sp = est.estimate();
+    CHECK(sp.normal_valid);
+    const Eigen::Vector3d n_exp(std::sin(pitch), 0.0, std::cos(pitch));
+    CHECK((sp.normal_w - n_exp).norm() < 1e-12);
+
+    // 四元数取反 (-q) 表示同一姿态，法向不变
+    Eigen::Quaterniond q_neg = q_pitch;
+    q_neg.coeffs() = -q_neg.coeffs();
+    est.set_attitude(q_neg, Eigen::Vector3d::Zero());
+    CHECK((est.estimate().normal_w - n_exp).norm() < 1e-12);
+
+    // 绕法向纯 yaw 不变
+    const Eigen::Quaterniond q_yaw(Eigen::AngleAxisd(1.23, Eigen::Vector3d::UnitZ()));
+    est.set_attitude(q_yaw, Eigen::Vector3d::Zero());
+    CHECK((est.estimate().normal_w - Eigen::Vector3d::UnitZ()).norm() < 1e-12);
+
+    // 零/NaN 四元数不得覆盖已有合法法向
+    est.set_attitude(q_pitch, Eigen::Vector3d::Zero());
+    est.set_attitude(Eigen::Quaterniond(0.0, 0.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+    CHECK(est.estimate().normal_valid);
+    CHECK((est.estimate().normal_w - n_exp).norm() < 1e-12);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    est.set_attitude(Eigen::Quaterniond(nan, 0.0, 0.0, 0.0), Eigen::Vector3d::Zero());
+    CHECK(est.estimate().normal_valid);
+    CHECK((est.estimate().normal_w - n_exp).norm() < 1e-12);
+    std::cout << "[PASS] Test 6: BaseMotionEstimate normal_w extraction & guards" << std::endl;
   }
 
   std::cout << "ALL BASE MOTION ESTIMATOR TESTS PASSED!" << std::endl;

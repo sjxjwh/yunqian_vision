@@ -572,6 +572,8 @@ int main(int argc, char * argv[])
     Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
     double base_jerk_psd = 75.0;
     double base_acc_tau_s = 0.0;
+    Eigen::Vector3d base_normal_w = Eigen::Vector3d::UnitZ();
+    bool base_normal_valid = false;
     Eigen::Vector3d chassis_rpy{0, 0, 0};
     double chassis_wz = 0.0;
     std::optional<auto_aim::Target> target;
@@ -646,6 +648,8 @@ int main(int argc, char * argv[])
         Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
         double base_jerk_psd = 75.0;
         double base_acc_tau_s = 0.0;
+        Eigen::Vector3d base_normal_w = Eigen::Vector3d::UnitZ();
+        bool base_normal_valid = false;
         Eigen::Vector3d chassis_rpy{0, 0, 0};
         double chassis_wz = 0.0;
         std::optional<auto_aim::Target> opt_target;
@@ -678,6 +682,8 @@ int main(int argc, char * argv[])
             base_cov_va = shared.base_cov_va;
             base_jerk_psd = shared.base_jerk_psd;
             base_acc_tau_s = shared.base_acc_tau_s;
+            base_normal_w = shared.base_normal_w;
+            base_normal_valid = shared.base_normal_valid;
             chassis_rpy = shared.chassis_rpy;
             chassis_wz = shared.chassis_wz;
             opt_target = shared.target;
@@ -726,6 +732,8 @@ int main(int argc, char * argv[])
           self_motion.cov_va = base_cov_va;
           self_motion.jerk_psd = base_jerk_psd;
           self_motion.acc_tau_s = base_acc_tau_s;
+          self_motion.normal_w = base_normal_w;
+          self_motion.normal_valid = base_normal_valid;
           self_motion.roll = gimbal_ypr[2];
           self_motion.pitch = chassis_rpy[1];
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
@@ -1188,13 +1196,17 @@ int main(int argc, char * argv[])
       extra_chassis_age_s = rx_chassis_age_ms * 1e-3;
     }
     const int64_t obs_ts_ns = static_cast<int64_t>(camera.timestamp_ns());
-    if (sim_synth_imu) {
-      // 合成独立 MEMS 6 轴 IMU + 2D 车体系轮速 (vx_B, vy_B)，兼容平地与斜坡
-      const Eigen::Vector3d c_rpy = camera.chassis_rpy();
-      const Eigen::Quaterniond q_WB =
+    const Eigen::Vector3d c_rpy = camera.chassis_rpy();
+    const bool c_rpy_finite = c_rpy.allFinite();
+    Eigen::Quaterniond q_WB = Eigen::Quaterniond::Identity();
+    if (c_rpy_finite) {
+      q_WB =
         Eigen::AngleAxisd(c_rpy[2], Eigen::Vector3d::UnitZ()) *
         Eigen::AngleAxisd(c_rpy[1], Eigen::Vector3d::UnitY()) *
         Eigen::AngleAxisd(c_rpy[0], Eigen::Vector3d::UnitX());
+    }
+    if (sim_synth_imu) {
+      // 合成独立 MEMS 6 轴 IMU + 2D 车体系轮速 (vx_B, vy_B)，兼容平地与斜坡
       const Eigen::Vector3d v_B = q_WB.toRotationMatrix().transpose() * self_vel;
       base_motion_est.update_velocity_body_2d(obs_ts_ns, q_WB, v_B.head<2>());
       // Gauss-Markov 低频零偏 + 独立白噪声（典型消费级 MEMS 200 ug/sqrt(Hz) @ 100Hz）
@@ -1210,6 +1222,13 @@ int main(int argc, char * argv[])
           synth_imu_noise(synth_imu_rng));
       base_motion_est.update_acceleration_body(obs_ts_ns, q_WB, f_B, -g_W);
     } else {
+      // 兼容舵轮/全向轮/轮腿通用接口：仅补接底盘姿态与 Z 轴角速度，不改变 update_velocity 观测与噪声
+      if (c_rpy_finite) {
+        const Eigen::Vector3d omega_B = std::isfinite(chassis_wz_meas)
+                                          ? Eigen::Vector3d(0.0, 0.0, chassis_wz_meas)
+                                          : Eigen::Vector3d::Zero();
+        base_motion_est.set_attitude(q_WB, omega_B);
+      }
       base_motion_est.update_velocity(obs_ts_ns, self_vel);
       // 注：daedalus 的 chassis_observation.accel_xyz_mps2 目前是同源 v_body 差分，
       // 按 math-reasoner 审查结论默认不作为独立 KF 观测重复融合；待接入真实独立 IMU 加速度后设
@@ -1223,6 +1242,15 @@ int main(int argc, char * argv[])
       }
     }
     const auto base_est = base_motion_est.estimate();
+    static bool logged_base_normal = false;
+    if (!logged_base_normal) {
+      logged_base_normal = true;
+      tools::logger()->info(
+        "[Sim] BaseMotion 姿态首帧透传至 SelfMotion: synth_imu={}, rpy_finite={}, "
+        "normal_valid={}, base_normal_w=({:.4f},{:.4f},{:.4f})",
+        sim_synth_imu, c_rpy_finite, base_est.normal_valid, base_est.normal_w.x(),
+        base_est.normal_w.y(), base_est.normal_w.z());
+    }
     last_rate_ts_ns = camera.timestamp_ns();
     (void)extra_chassis_age_s;
 
@@ -1407,6 +1435,8 @@ int main(int argc, char * argv[])
         shared.base_cov_va = base_est.covariance_pva.block<6, 6>(3, 3);
         shared.base_jerk_psd = base_motion_est.config().jerk_psd;
         shared.base_acc_tau_s = base_motion_est.config().acc_tau_s;
+        shared.base_normal_w = base_est.normal_w;
+        shared.base_normal_valid = base_est.normal_valid;
         shared.chassis_rpy = chassis_rpy;
         shared.chassis_wz = chassis_wz;
         shared.target = targets.empty() ? std::nullopt : std::optional<auto_aim::Target>(targets.front());

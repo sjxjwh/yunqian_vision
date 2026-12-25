@@ -347,6 +347,16 @@ BaseMotionEstimate BaseMotionEstimator::estimate() const
   out.acceleration_W = a_out;
   out.orientation_WB = q_WB_;
   out.angular_velocity_B = omega_B_;
+  out.normal_w = Eigen::Vector3d::UnitZ();
+  out.normal_valid = false;
+  if (q_WB_.coeffs().allFinite() && q_WB_.squaredNorm() >= 1e-12) {
+    const Eigen::Quaterniond qn = q_WB_.normalized();
+    const Eigen::Vector3d n = qn * Eigen::Vector3d::UnitZ();
+    if (n.allFinite() && n.squaredNorm() >= 1e-12) {
+      out.normal_w = n.normalized();
+      out.normal_valid = true;
+    }
+  }
   out.covariance_pva.setZero();
   out.covariance_pva.block<6, 6>(3, 3) = P_;
   out.initialized = initialized_;

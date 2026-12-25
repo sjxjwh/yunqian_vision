@@ -2,11 +2,13 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "io/sim/sim_gimbal_model.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/target.hpp"
+#include "tools/base_motion_estimator.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/sim_metrics.hpp"
 #include "tools/trajectory.hpp"
@@ -277,6 +279,78 @@ int main()
       !ok_hi || !ok_hi_u || !(std::abs(hi_min) < 120.0) || !(hi_max > 179.9) ||
       !(hi_max_unclipped > std::abs(hi_min_unclipped) * 2.5)) {
       std::cerr << "[FAIL] Test 6.4 asymmetric spinning constraint failed\n";
+      failures++;
+    }
+  }
+
+  // 7. 各向异性前瞻位移过程噪声 Q_disp 数学不变量测试
+  {
+    const double q = 0.04;
+    const double alpha = 0.05;
+    Eigen::Matrix3d Q;
+    bool ok = true;
+
+    // 7.1 alpha=1.0 等价各向同性 q*I
+    ok &= auto_aim::Planner::make_disp_process_cov(q, 1.0, Eigen::Vector3d::UnitZ(), true, Q);
+    ok &= (Q - q * Eigen::Matrix3d::Identity()).norm() < 1e-12;
+
+    // 7.2 平地 n=(0,0,1) => diag(q, q, q*alpha)
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, Eigen::Vector3d::UnitZ(), true, Q);
+    Eigen::Matrix3d Q_flat = Eigen::Vector3d(q, q, q * alpha).asDiagonal();
+    ok &= (Q - Q_flat).norm() < 1e-12;
+
+    // 7.3 绕法向纯 yaw 不变
+    const Eigen::Quaterniond q_yaw(Eigen::AngleAxisd(0.87, Eigen::Vector3d::UnitZ()));
+    Eigen::Matrix3d Q_yaw;
+    ok &= auto_aim::Planner::make_disp_process_cov(
+      q, alpha, q_yaw * Eigen::Vector3d::UnitZ(), true, Q_yaw);
+    ok &= (Q_yaw - Q_flat).norm() < 1e-12;
+
+    // 7.4 15° pitch 斜坡 Q_ZZ / q ≈ 0.11364，且对称
+    const double pitch = 15.0 * M_PI / 180.0;
+    const Eigen::Quaterniond q_pitch(Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()));
+    const Eigen::Vector3d n_pitch = q_pitch * Eigen::Vector3d::UnitZ();
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, n_pitch, true, Q);
+    const double qzz_ratio = Q(2, 2) / q;
+    const double exp_ratio = 1.0 - (1.0 - alpha) * std::cos(pitch) * std::cos(pitch);
+    ok &= std::abs(qzz_ratio - exp_ratio) < 1e-12 && std::abs(qzz_ratio - 0.11364) < 1e-5;
+    ok &= (Q - Q.transpose()).norm() < 1e-12;
+
+    // 7.5 q_WB 取反 (-q_WB) 不变（经 BaseMotionEstimator::estimate）
+    tools::BaseMotionEstimator bme;
+    Eigen::Quaterniond q_neg = q_pitch;
+    q_neg.coeffs() = -q_neg.coeffs();
+    bme.set_attitude(q_pitch, Eigen::Vector3d::Zero());
+    const auto e1 = bme.estimate();
+    bme.set_attitude(q_neg, Eigen::Vector3d::Zero());
+    const auto e2 = bme.estimate();
+    Eigen::Matrix3d Q1, Q2;
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, e1.normal_w, e1.normal_valid, Q1);
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, e2.normal_w, e2.normal_valid, Q2);
+    ok &= e1.normal_valid && e2.normal_valid && (Q1 - Q2).norm() < 1e-12;
+
+    // 7.6 非法/零/NaN 法向或 normal_valid=false 回退各向同性 q*I
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const Eigen::Matrix3d Q_iso = q * Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d Qf;
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, n_pitch, false, Qf) &&
+          (Qf - Q_iso).norm() < 1e-12;
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, Eigen::Vector3d::Zero(), true, Qf) &&
+          (Qf - Q_iso).norm() < 1e-12;
+    ok &= auto_aim::Planner::make_disp_process_cov(q, alpha, Eigen::Vector3d(nan, 0.0, 1.0), true, Qf) &&
+          (Qf - Q_iso).norm() < 1e-12;
+    ok &= auto_aim::Planner::make_disp_process_cov(q, nan, n_pitch, true, Qf) &&
+          (Qf - Q_iso).norm() < 1e-12;
+
+    // 7.7 负/NaN q_var 返回 false
+    ok &= !auto_aim::Planner::make_disp_process_cov(-1e-3, alpha, n_pitch, true, Qf);
+    ok &= !auto_aim::Planner::make_disp_process_cov(nan, alpha, n_pitch, true, Qf);
+
+    std::printf(
+      "[Test 7] 各向异性 Q_disp: flat_zz/q=%.3f, pitch15_zz/q=%.5f (exp=%.5f), status=%s\n",
+      Q_flat(2, 2) / q, qzz_ratio, exp_ratio, ok ? "PASS" : "FAIL");
+    if (!ok) {
+      std::cerr << "[FAIL] Test 7 anisotropic Q_disp invariant check failed\n";
       failures++;
     }
   }

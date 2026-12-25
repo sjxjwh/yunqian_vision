@@ -158,6 +158,24 @@ bool Planner::yaw_tn_accel_bounds(
   return true;
 }
 
+bool Planner::make_disp_process_cov(
+  double q_var, double alpha_z, const Eigen::Vector3d & normal_w, bool normal_valid,
+  Eigen::Matrix3d & Q_disp)
+{
+  if (!std::isfinite(q_var) || q_var < 0.0) return false;
+  Q_disp = q_var * Eigen::Matrix3d::Identity();
+  if (
+    q_var > 0.0 && std::isfinite(alpha_z) && alpha_z > 0.0 && alpha_z < 1.0 && normal_valid &&
+    normal_w.allFinite() && normal_w.squaredNorm() >= 1e-12) {
+    const Eigen::Vector3d n = normal_w.normalized();
+    Eigen::Matrix3d Q =
+      q_var * (Eigen::Matrix3d::Identity() - (1.0 - alpha_z) * (n * n.transpose()));
+    Q = 0.5 * (Q + Q.transpose()).eval();
+    if (Q.allFinite()) Q_disp = Q;
+  }
+  return true;
+}
+
 Planner::Planner(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -224,6 +242,22 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_latency_s"]) {
     fire_latency_s_ = std::clamp(yaml["fire_latency_s"].as<double>(), 0.0, 0.1);
   }
+  if (yaml["disp_q_normal_ratio"]) {
+    const double v = yaml["disp_q_normal_ratio"].as<double>();
+    if (std::isfinite(v)) disp_q_normal_ratio_ = std::clamp(v, 1e-3, 1.0);
+  }
+  if (const char * env = std::getenv("DISP_Q_NORMAL_RATIO"); env && *env) {
+    char * end = nullptr;
+    const double v = std::strtod(env, &end);
+    if (end != env && *end == '\0' && std::isfinite(v)) {
+      disp_q_normal_ratio_ = std::clamp(v, 1e-3, 1.0);
+    } else {
+      tools::logger()->warn(
+        "[Planner] invalid DISP_Q_NORMAL_RATIO='{}', keeping disp_q_normal_ratio={:.4f}", env,
+        disp_q_normal_ratio_);
+    }
+  }
+  tools::logger()->info("[Planner] disp_q_normal_ratio={:.4f}", disp_q_normal_ratio_);
   if (yaml["max_fire_rate_hz"]) {
     max_fire_rate_hz_.store(
       std::clamp(yaml["max_fire_rate_hz"].as<double>(), 1.0, 25.0), std::memory_order_relaxed);
@@ -696,15 +730,25 @@ bool Planner::check_ballistic_hit(
               x * x * x / 3.0 - x * x + x - 2.0 * x * ex - 0.5 * std::expm1(-2.0 * x);
             q_var = q_b / std::pow(lam, 5) * std::max(0.0, f);
           }
-          cov_disp += q_var * Eigen::Matrix3d::Identity();
+          Eigen::Matrix3d Q_disp = Eigen::Matrix3d::Zero();
+          if (make_disp_process_cov(
+                q_var, disp_q_normal_ratio_, active_self_motion_.normal_w,
+                active_self_motion_.normal_valid, Q_disp)) {
+            cov_disp += Q_disp;
+          }
         } else {
           Eigen::Matrix<double, 3, 6> J_b = Eigen::Matrix<double, 3, 6>::Zero();
           J_b.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
           J_b.block<3, 3>(0, 3) = (0.5 * T_b * T_b) * Eigen::Matrix3d::Identity();
           cov_disp = J_b * active_self_motion_.cov_va * J_b.transpose();
           const double t5 = T_b * T_b * T_b * T_b * T_b;
-          cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
-                      Eigen::Matrix3d::Identity();
+          const double q_var = std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0;
+          Eigen::Matrix3d Q_disp = Eigen::Matrix3d::Zero();
+          if (make_disp_process_cov(
+                q_var, disp_q_normal_ratio_, active_self_motion_.normal_w,
+                active_self_motion_.normal_valid, Q_disp)) {
+            cov_disp += Q_disp;
+          }
         }
         // 使用完整 2x3 斜投影 A_loc * cov_disp * A_loc^T，兼容 RMUC 斜坡非零 roll/pitch 时的
         // Z 方向位移方差与 XZ/YZ 交叉协方差。
