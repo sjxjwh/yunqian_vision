@@ -492,7 +492,7 @@ int main(int argc, char * argv[])
     if (const char * v = std::getenv(name); v && *v) return std::atof(v);
     return def_val;
   };
-  base_cfg.acc_tau_s = std::max(0.0, read_env_double("SIM_BASE_ACC_TAU_S", 0.0));
+  base_cfg.acc_tau_s = std::max(0.0, read_env_double("SIM_BASE_ACC_TAU_S", 0.05));
   tools::BaseMotionEstimator base_motion_est(base_cfg);
   // 可选仿真合成独立 MEMS 6 轴 IMU 加速度流（SIM_SYNTH_IMU=1）：
   // 200 ug/sqrt(Hz) @ 100 Hz ENBW -> sigma_a ≈ 0.02 m/s^2 + 低频 Gauss-Markov 零偏（初始 15 mg）
