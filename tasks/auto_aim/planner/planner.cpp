@@ -823,6 +823,12 @@ bool Planner::check_ballistic_hit(
       fire_hold_cnt_ = 0;
     }
     last_prob_fire_ = fire_ok;
+    if (out_diag) {
+      out_diag->geo_ok =
+        has_near_hit && (near_cos_inc >= cos_max_inc) &&
+        (std::abs(near_y_norm) <= 1.0) && (std::abs(near_z_norm) <= 1.0);
+      out_diag->conf_ok = fire_ok;
+    }
     return fire_ok;
   }
 

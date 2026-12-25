@@ -46,6 +46,8 @@ struct FireDiagnostics
   float fire_rate_hz = 0.0f;    // 建议射频 (Hz)，0 表示停火
   double sigma_y_m = 0.0;       // 投影至装甲板横向的总等效标准差 (m)
   double sigma_z_m = 0.0;       // 投影至装甲板纵向的总等效标准差 (m)
+  bool geo_ok = false;          // 三轴诊断：纯几何可达（不看协方差/概率门控）
+  bool conf_ok = false;         // 三轴诊断：条件概率门控通过
 };
 
 // 2027 规则动态火控阈值偏置枚举（见 AGENTS.md §8.5）：

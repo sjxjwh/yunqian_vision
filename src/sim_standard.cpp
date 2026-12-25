@@ -593,6 +593,7 @@ int main(int argc, char * argv[])
       uint64_t last_live_seq = 0;
       auto next_tick = std::chrono::steady_clock::now();
       auto last_plan_report = next_tick;
+      uint64_t diag_ticks = 0, diag_valid = 0, diag_geo = 0, diag_conf = 0;
       auto last_plan_tick = std::chrono::steady_clock::time_point{};
 
       struct MuzzlePoseSample
@@ -721,6 +722,14 @@ int main(int argc, char * argv[])
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
           self_motion.chassis_wz = chassis_wz;
           auto plan = planner->plan(opt_target, bullet_speed, fire_yp, frame_age_s, self_motion);
+          ++diag_ticks;
+          if (plan.control) {
+            ++diag_valid;
+            if (plan.diag.geo_ok) {
+              ++diag_geo;
+              if (plan.diag.conf_ok) ++diag_conf;
+            }
+          }
 
           io::Command command{plan.control, plan.fire, plan.yaw, plan.pitch};
           double distance = 0.0;
@@ -989,12 +998,15 @@ int main(int argc, char * argv[])
           if (now - last_plan_report >= std::chrono::seconds(1)) {
             int vf = vis_frames.exchange(0);
             int pf = plan_frames.exchange(0);
+            const double p_v = (diag_ticks > 0) ? (100.0 * diag_valid / diag_ticks) : 0.0;
+            const double d_geo = (diag_valid > 0) ? (100.0 * diag_geo / diag_valid) : 0.0;
+            const double d_conf = (diag_geo > 0) ? (100.0 * diag_conf / diag_geo) : 0.0;
             tools::logger()->info(
               "[Sim] 视觉 {} FPS / 规划 {} Hz，检出装甲 {}，跟踪目标 {}，control={} "
               "cmd_yaw={:.1f}° cmd_pitch={:.1f}° muzzle_yaw={:.1f}° muzzle_pitch={:.1f}° "
               "dist={:.3f}m bearing={:.1f}° w={:.2f} r={:.3f} id={} "
               "recon_hit={:.1f}%({}/{}) sim_hit={:.1f}%({}/{}) "
-              "fire_duty={:.1f}% yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
+              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
               vf, pf, armor_count, opt_target.has_value() ? 1 : 0, command.control,
               command.yaw * 180 / M_PI, command.pitch * 180 / M_PI, muzzle_ypr[0] * 180 / M_PI,
               muzzle_ypr[1] * 180 / M_PI, distance, target_bearing,
@@ -1002,8 +1014,8 @@ int main(int argc, char * argv[])
               opt_target.has_value() ? opt_target->ekf_x()[8] : 0.0,
               opt_target.has_value() ? opt_target->last_id : -1, msnap.hit_rate * 100.0, msnap.hits,
               msnap.resolved, view.sim_hit_rate * 100.0, view.sim_hits, view.sim_resolved_shots,
-              msnap.fire_duty * 100.0, msnap.yaw_err_rms * 180 / M_PI, last_gt_dxy.x(),
-              last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
+              msnap.fire_duty * 100.0, p_v, d_geo, d_conf, msnap.yaw_err_rms * 180 / M_PI,
+              last_gt_dxy.x(), last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
             last_plan_report = now;
             if (enable_profile) prof.dump_and_clear();
           }
