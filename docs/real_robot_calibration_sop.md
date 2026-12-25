@@ -27,7 +27,7 @@
    - **满幅 `1440×1080`（Bayer8）**：推荐 **`180 ~ 205 FPS`**（默认 **`200 FPS`**，相对 USB 3.0 极限 `225 FPS` 留 10~20% 余量）；
    - **传感器硬件 ROI**：推荐 **`210 ~ 240 FPS`**（默认 **`220 FPS`**；切勿追求 `300 FPS`，在 `3.5 ms` 推理下会队列过载且理想 RMSE 边际收益仅 `2~3%`）；
    - **曝光时间**：常规 `1 rad/s` 取 **`2.0 ~ 2.5 ms`**，高速双旋 `1.5~2.0 rad/s` 取 **`1.2 ~ 1.7 ms`**（最优近似 $t_{\text{opt}}[\mathrm{ms}] \approx 2.49 / |\omega_{\text{img}}|$），暗光低速不超过 `3.5~4.0 ms`；
-   - **最优区验收门槛**：有效观测率 $\eta = f_{\text{eff}} / f_{\text{cam}} > 98\%$、GPU 推理利用率 `< 85%`、曝光中点至消费端额外排队延迟 `P95 < 1 ms` / `P99 < 2 ms` 且无持续漂移；再提 `20~25%` 帧率后固定前瞻 RMSE 改善 `< 2~3%` 即进入饱和甜点区。
+   - **最优区验收门槛**：有效观测率 $\eta = f_{\text{eff}} / f_{\text{cam}} > 98\%$、GPU 推理利用率 `< 85%`、曝光中点至消费端额外排队延迟 `P95 < 1 ms` / `P99 < 2 ms` 且无持续漂移；`SyncRecorder` 统计相机 `frame_dt` 须满足 **`P95 - P50 < 0.5 ms`**（200 FPS 下中位 `5.0 ms`，无周期性丢帧毛刺）；再提 `20~25%` 帧率后固定前瞻 RMSE 改善 `< 2~3%` 即进入饱和甜点区。
 3. **数据齐备性检查**：
    - 确认下位机已按 [`docs/chassis_odometry_protocol.md`](chassis_odometry_protocol.md) 上报 `GimbalToVision`（含 `q`、`v_chassis_body`、`base_age_ms`、`slip_flag`、6 轴 IMU 比力）。
    - 录制 4 段基础包（每段 20~30 s，供离线 `SyncPlayer` 反复回放验证）：
