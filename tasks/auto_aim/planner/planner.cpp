@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -1012,6 +1013,37 @@ Plan Planner::plan_impl(
     std::chrono::duration<double>(solve_now_t - prev_solve_t_).count() < 0.05;
   const double pitch0 = traj(2, HALF_HORIZON);
 
+  // P0-4.1：带跨帧参考状态继承的因果滚动时域 MPC（默认开启，可用 PLANNER_CAUSAL_MPC=0 回退双边模式做 A/B）
+  static const bool kCausalMpc = []() {
+    if (const char * v = std::getenv("PLANNER_CAUSAL_MPC"); v && *v) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
+  const bool use_causal_yaw = kCausalMpc && !use_yaw_plant_;
+  const bool use_causal_pitch = kCausalMpc && !use_pitch_plant_;
+  const auto ref_epoch = target_obs.has_value() ? solve_now_t : target.timestamp();
+  double ref_dt = 0.0;
+  bool ref_cont = false;
+  if (has_prev_ref_) {
+    ref_dt = std::chrono::duration<double>(ref_epoch - prev_ref_t_).count();
+    if (ref_dt > 1e-4 && ref_dt <= 0.08) ref_cont = true;
+  }
+  double p0_yaw_abs = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
+  double v0_yaw = traj(1, HALF_HORIZON);
+  if (use_causal_yaw && ref_cont) {
+    p0_yaw_abs = tools::limit_rad(
+      prev_ref_yaw_ + prev_ref_yaw_vel_ * ref_dt + 0.5 * prev_ref_yaw_acc_ * ref_dt * ref_dt);
+    v0_yaw = std::clamp(prev_ref_yaw_vel_ + prev_ref_yaw_acc_ * ref_dt, -20.0, 20.0);
+  }
+  double p0_pitch_abs = traj(2, HALF_HORIZON);
+  double v0_pitch = traj(3, HALF_HORIZON);
+  if (use_causal_pitch && ref_cont) {
+    p0_pitch_abs =
+      prev_ref_pitch_ + prev_ref_pitch_vel_ * ref_dt + 0.5 * prev_ref_pitch_acc_ * ref_dt * ref_dt;
+    v0_pitch = std::clamp(prev_ref_pitch_vel_ + prev_ref_pitch_acc_ * ref_dt, -15.0, 15.0);
+  }
+
   // 3. Solve yaw
   double yaw_u_lo = -1e9, yaw_u_hi = 1e9;
   if (use_yaw_plant_) {
@@ -1027,9 +1059,25 @@ Plan Planner::plan_impl(
     yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
   } else {
     Eigen::Matrix<double, 2, HORIZON> xref_norm;
-    xref_norm.row(0) = traj.row(0) / kPosScale;
-    xref_norm.row(1) = traj.row(1) / kVelScale;
-    Eigen::Vector2d x0_norm(xref_norm(0, 0), xref_norm(1, 0));
+    Eigen::Vector2d x0_norm;
+    if (use_causal_yaw) {
+      for (int k = 0; k < HALF_HORIZON; ++k) {
+        xref_norm(0, k) = traj(0, HALF_HORIZON + k) / kPosScale;
+        xref_norm(1, k) = traj(1, HALF_HORIZON + k) / kVelScale;
+      }
+      for (int k = HALF_HORIZON; k < HORIZON; ++k) {
+        const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
+        xref_norm(0, k) = (traj(0, HORIZON - 1) + traj(1, HORIZON - 1) * dt_tail) / kPosScale;
+        xref_norm(1, k) = traj(1, HORIZON - 1) / kVelScale;
+      }
+      const double yaw_ref0 = traj(0, HALF_HORIZON);
+      const double p0_yaw_rel = yaw_ref0 + tools::limit_rad(p0_yaw_abs - (yaw0 + yaw_ref0));
+      x0_norm << p0_yaw_rel / kPosScale, v0_yaw / kVelScale;
+    } else {
+      xref_norm.row(0) = traj.row(0) / kPosScale;
+      xref_norm.row(1) = traj.row(1) / kVelScale;
+      x0_norm << xref_norm(0, 0), xref_norm(1, 0);
+    }
     const double d_yaw0_norm = tools::limit_rad(prev_yaw0_ - yaw0) / kPosScale;
     warm_start_axis(yaw_solver_, can_warm, d_yaw0_norm, x0_norm);
     tiny_set_x0(yaw_solver_, x0_norm);
@@ -1143,9 +1191,23 @@ Plan Planner::plan_impl(
     pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
   } else {
     Eigen::Matrix<double, 2, HORIZON> xref_norm;
-    xref_norm.row(0) = (traj.row(2).array() - pitch0) / kPosScale;
-    xref_norm.row(1) = traj.row(3) / kVelScale;
-    Eigen::Vector2d x0_norm(xref_norm(0, 0), xref_norm(1, 0));
+    Eigen::Vector2d x0_norm;
+    if (use_causal_pitch) {
+      for (int k = 0; k < HALF_HORIZON; ++k) {
+        xref_norm(0, k) = (traj(2, HALF_HORIZON + k) - pitch0) / kPosScale;
+        xref_norm(1, k) = traj(3, HALF_HORIZON + k) / kVelScale;
+      }
+      for (int k = HALF_HORIZON; k < HORIZON; ++k) {
+        const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
+        xref_norm(0, k) = ((traj(2, HORIZON - 1) - pitch0) + traj(3, HORIZON - 1) * dt_tail) / kPosScale;
+        xref_norm(1, k) = traj(3, HORIZON - 1) / kVelScale;
+      }
+      x0_norm << (p0_pitch_abs - pitch0) / kPosScale, v0_pitch / kVelScale;
+    } else {
+      xref_norm.row(0) = (traj.row(2).array() - pitch0) / kPosScale;
+      xref_norm.row(1) = traj.row(3) / kVelScale;
+      x0_norm << xref_norm(0, 0), xref_norm(1, 0);
+    }
     const double d_pitch0_norm = (prev_pitch0_ - pitch0) / kPosScale;
     warm_start_axis(pitch_solver_, can_warm, d_pitch0_norm, x0_norm);
     tiny_set_x0(pitch_solver_, x0_norm);
@@ -1164,24 +1226,45 @@ Plan Planner::plan_impl(
   plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
 
-  const double yaw_cmd_rel = use_yaw_plant_
-                               ? std::clamp(yaw_solver_->work->u(0, HALF_HORIZON), yaw_u_lo, yaw_u_hi)
-                               : (yaw_solver_->work->x(0, HALF_HORIZON) * kPosScale);
-  plan.yaw = tools::limit_rad(yaw_cmd_rel + yaw0);
-  plan.yaw_vel =
-    use_yaw_plant_ ? yaw_solver_->work->x(1, HALF_HORIZON)
-                   : (yaw_solver_->work->x(1, HALF_HORIZON) * kVelScale);
-  plan.yaw_acc =
-    use_yaw_plant_ ? 0.0f : static_cast<float>(yaw_solver_->work->u(0, HALF_HORIZON) * kAccScale);
+  if (use_causal_yaw) {
+    plan.yaw = static_cast<float>(p0_yaw_abs);
+    plan.yaw_vel = static_cast<float>(v0_yaw);
+    plan.yaw_acc = static_cast<float>(yaw_solver_->work->u(0, 0) * kAccScale);
+  } else {
+    const double yaw_cmd_rel = use_yaw_plant_
+                                 ? std::clamp(yaw_solver_->work->u(0, HALF_HORIZON), yaw_u_lo, yaw_u_hi)
+                                 : (yaw_solver_->work->x(0, HALF_HORIZON) * kPosScale);
+    plan.yaw = tools::limit_rad(yaw_cmd_rel + yaw0);
+    plan.yaw_vel =
+      use_yaw_plant_ ? yaw_solver_->work->x(1, HALF_HORIZON)
+                     : (yaw_solver_->work->x(1, HALF_HORIZON) * kVelScale);
+    plan.yaw_acc =
+      use_yaw_plant_ ? 0.0f : static_cast<float>(yaw_solver_->work->u(0, HALF_HORIZON) * kAccScale);
+  }
 
-  plan.pitch = use_pitch_plant_
-                 ? std::clamp(pitch_solver_->work->u(0, HALF_HORIZON), pitch_u_lo, pitch_u_hi)
-                 : (pitch0 + pitch_solver_->work->x(0, HALF_HORIZON) * kPosScale);
-  plan.pitch_vel =
-    use_pitch_plant_ ? pitch_solver_->work->x(1, HALF_HORIZON)
-                     : (pitch_solver_->work->x(1, HALF_HORIZON) * kVelScale);
-  plan.pitch_acc =
-    use_pitch_plant_ ? 0.0f : static_cast<float>(pitch_solver_->work->u(0, HALF_HORIZON) * kAccScale);
+  if (use_causal_pitch) {
+    plan.pitch = static_cast<float>(p0_pitch_abs);
+    plan.pitch_vel = static_cast<float>(v0_pitch);
+    plan.pitch_acc = static_cast<float>(pitch_solver_->work->u(0, 0) * kAccScale);
+  } else {
+    plan.pitch = use_pitch_plant_
+                   ? std::clamp(pitch_solver_->work->u(0, HALF_HORIZON), pitch_u_lo, pitch_u_hi)
+                   : (pitch0 + pitch_solver_->work->x(0, HALF_HORIZON) * kPosScale);
+    plan.pitch_vel =
+      use_pitch_plant_ ? pitch_solver_->work->x(1, HALF_HORIZON)
+                       : (pitch_solver_->work->x(1, HALF_HORIZON) * kVelScale);
+    plan.pitch_acc =
+      use_pitch_plant_ ? 0.0f : static_cast<float>(pitch_solver_->work->u(0, HALF_HORIZON) * kAccScale);
+  }
+
+  prev_ref_yaw_ = plan.yaw;
+  prev_ref_yaw_vel_ = plan.yaw_vel;
+  prev_ref_yaw_acc_ = plan.yaw_acc;
+  prev_ref_pitch_ = plan.pitch;
+  prev_ref_pitch_vel_ = plan.pitch_vel;
+  prev_ref_pitch_acc_ = plan.pitch_acc;
+  prev_ref_t_ = ref_epoch;
+  has_prev_ref_ = true;
 
   const int delay_steps =
     std::clamp(static_cast<int>(std::lround(active_delay_time_ / DT)), 0, HALF_HORIZON - 1);
@@ -1257,12 +1340,22 @@ Plan Planner::plan_impl(
 
     const int lat_idx =
       std::clamp(now_idx + static_cast<int>(std::lround(fire_latency_s_ / DT)), 0, HORIZON - 1);
-    const double sol_yaw_lat = tools::limit_rad(
-      (use_yaw_plant_ ? yaw_solver_->work->x(0, lat_idx)
-                      : (yaw_solver_->work->x(0, lat_idx) * kPosScale)) + yaw0);
-    const double sol_pitch_lat = use_pitch_plant_
-                                   ? pitch_solver_->work->x(0, lat_idx)
-                                   : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale);
+    const double sol_yaw_lat =
+      use_causal_yaw
+        ? ((lat_idx >= HALF_HORIZON)
+             ? tools::limit_rad(yaw_solver_->work->x(0, lat_idx - HALF_HORIZON) * kPosScale + yaw0)
+             : tools::limit_rad(traj(0, lat_idx) + yaw0))
+        : tools::limit_rad(
+            (use_yaw_plant_ ? yaw_solver_->work->x(0, lat_idx)
+                            : (yaw_solver_->work->x(0, lat_idx) * kPosScale)) +
+            yaw0);
+    const double sol_pitch_lat =
+      use_causal_pitch
+        ? ((lat_idx >= HALF_HORIZON)
+             ? (pitch0 + pitch_solver_->work->x(0, lat_idx - HALF_HORIZON) * kPosScale)
+             : traj(2, lat_idx))
+        : (use_pitch_plant_ ? pitch_solver_->work->x(0, lat_idx)
+                            : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale));
 
     double lead_dy = std::clamp(gimbal_vel_filt_[0] * fire_latency_s_, -0.10, 0.10);
     double lead_dp = std::clamp(gimbal_vel_filt_[1] * fire_latency_s_, -0.08, 0.08);
@@ -1294,20 +1387,34 @@ Plan Planner::plan_impl(
     // 无云台反馈时退回 MPC 规划状态检查
     const int fire_idx = std::clamp(now_idx + shoot_offset_, 0, HORIZON - 1);
     const double yaw_sol_fire =
-      use_yaw_plant_ ? yaw_solver_->work->x(0, fire_idx)
-                     : (yaw_solver_->work->x(0, fire_idx) * kPosScale);
+      use_causal_yaw
+        ? ((fire_idx >= HALF_HORIZON) ? (yaw_solver_->work->x(0, fire_idx - HALF_HORIZON) * kPosScale)
+                                      : traj(0, fire_idx))
+        : (use_yaw_plant_ ? yaw_solver_->work->x(0, fire_idx)
+                          : (yaw_solver_->work->x(0, fire_idx) * kPosScale));
     const double pitch_sol_fire =
-      use_pitch_plant_ ? pitch_solver_->work->x(0, fire_idx)
-                       : (pitch0 + pitch_solver_->work->x(0, fire_idx) * kPosScale);
+      use_causal_pitch
+        ? ((fire_idx >= HALF_HORIZON)
+             ? (pitch0 + pitch_solver_->work->x(0, fire_idx - HALF_HORIZON) * kPosScale)
+             : traj(2, fire_idx))
+        : (use_pitch_plant_ ? pitch_solver_->work->x(0, fire_idx)
+                            : (pitch0 + pitch_solver_->work->x(0, fire_idx) * kPosScale));
     const double plan_err = std::hypot(
       traj(0, fire_idx) - yaw_sol_fire,
       traj(2, fire_idx) - pitch_sol_fire);
     const double yaw_sol_now =
-      use_yaw_plant_ ? yaw_solver_->work->x(0, now_idx)
-                     : (yaw_solver_->work->x(0, now_idx) * kPosScale);
+      use_causal_yaw
+        ? ((now_idx >= HALF_HORIZON) ? (yaw_solver_->work->x(0, now_idx - HALF_HORIZON) * kPosScale)
+                                     : traj(0, now_idx))
+        : (use_yaw_plant_ ? yaw_solver_->work->x(0, now_idx)
+                          : (yaw_solver_->work->x(0, now_idx) * kPosScale));
     const double pitch_sol_now =
-      use_pitch_plant_ ? pitch_solver_->work->x(0, now_idx)
-                       : (pitch0 + pitch_solver_->work->x(0, now_idx) * kPosScale);
+      use_causal_pitch
+        ? ((now_idx >= HALF_HORIZON)
+             ? (pitch0 + pitch_solver_->work->x(0, now_idx - HALF_HORIZON) * kPosScale)
+             : traj(2, now_idx))
+        : (use_pitch_plant_ ? pitch_solver_->work->x(0, now_idx)
+                            : (pitch0 + pitch_solver_->work->x(0, now_idx) * kPosScale));
     const double planned_yaw = tools::limit_rad(yaw_sol_now + yaw0);
     const double planned_pitch = pitch_sol_now;
     plan.diag.yaw_err = tools::limit_rad(planned_yaw - now_aim_yaw);
@@ -1348,7 +1455,11 @@ Plan Planner::plan(
   std::optional<Target> target, double bullet_speed, std::optional<Eigen::Vector2d> gimbal_yp,
   double frame_age_s, const SelfMotion & self_motion)
 {
-  if (!target.has_value()) return {false};
+  if (!target.has_value()) {
+    has_prev_ref_ = false;
+    has_prev_solve_ = false;
+    return {false};
+  }
 
   double delay_time =
     std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;

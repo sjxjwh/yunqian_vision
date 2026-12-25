@@ -47,6 +47,7 @@ ScenarioResult run_closed_loop(
   const double dt = 0.01;  // 100 Hz
   const int steps = static_cast<int>(duration_s / dt);
   gimbal_model.reset(0.0, 0.0, 0ULL);
+  const auto t_base = target.timestamp();
 
   tools::SimMetricsSnapshot last_snap{};
   for (int k = 0; k < steps; ++k) {
@@ -54,8 +55,9 @@ ScenarioResult run_closed_loop(
     const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
 
     if (k > 0) {
-      // 真实世界：敌方旋转且位置相对我方移动（我方以 v_self_true 跑打）
-      target.predict(dt, v_self_true);
+      // 真实世界：敌方旋转且位置相对我方移动（我方以 v_self_true 跑打），同步推进 target 时间戳
+      const auto tk = t_base + std::chrono::milliseconds(static_cast<int64_t>(k * 10));
+      target.predict(tk, v_self_true);
       // 单元测试无视觉 update()，清空持续累加的过程噪声协方差 P，避免 6s 纯预测导致 P 发散到数十米
       const_cast<tools::ExtendedKalmanFilter &>(target.ekf()).P.setZero();
     }

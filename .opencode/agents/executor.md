@@ -6,7 +6,7 @@ description: >-
   严禁用于：EKF/UKF/雅可比矩阵推导、质点轨迹动力学建模、控制器理论设计、
   时间戳对齐算法推导，或改动小于 3 个文件的简单小修小补。
 mode: subagent
-model: mygemini/gemini-helium
+model: yapigemini/gemini-helium
 permissions:
   - action: edit
     resource: "*"

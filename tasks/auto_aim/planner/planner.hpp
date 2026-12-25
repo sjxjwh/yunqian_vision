@@ -267,11 +267,19 @@ private:
   std::chrono::steady_clock::time_point prev_gimbal_t_{};
   Eigen::Vector2d gimbal_vel_filt_ = Eigen::Vector2d::Zero();
 
-  // TinyMPC 跨拍 warm-start 状态（仅非 plant 无量纲双积分器模式使用）
+  // TinyMPC 跨拍 warm-start 与因果参考状态继承（P0-4.1）
   bool has_prev_solve_ = false;
   double prev_yaw0_ = 0.0;
   double prev_pitch0_ = 0.0;
   std::chrono::steady_clock::time_point prev_solve_t_{};
+  bool has_prev_ref_ = false;
+  double prev_ref_yaw_ = 0.0;
+  double prev_ref_yaw_vel_ = 0.0;
+  double prev_ref_yaw_acc_ = 0.0;
+  double prev_ref_pitch_ = 0.0;
+  double prev_ref_pitch_vel_ = 0.0;
+  double prev_ref_pitch_acc_ = 0.0;
+  std::chrono::steady_clock::time_point prev_ref_t_{};
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;
