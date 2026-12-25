@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <random>
+#include <stdexcept>
 
 #include "tasks/auto_aim/classifier.hpp"
 #include "tools/img_tools.hpp"
@@ -35,6 +36,7 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
   save_path_ = "imgs";
   std::filesystem::create_directory(save_path_);
 
+#ifdef SP_WITH_OPENVINO
   auto model = core_.read_model(model_path_);
   ov::preprocess::PrePostProcessor ppp(model);
   auto & input = ppp.input();
@@ -68,6 +70,9 @@ YOLOV8::YOLOV8(const std::string & config_path, bool debug)
       model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
   }
   infer_request_ = compiled_model_.create_infer_request();
+#else
+  throw std::runtime_error("YOLOV8 requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
@@ -100,6 +105,7 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
   auto input = cv::Mat(416, 416, CV_8UC3, cv::Scalar(0, 0, 0));
   auto roi = cv::Rect(0, 0, w, h);
   cv::resize(bgr_img, input(roi), {w, h});
+#ifdef SP_WITH_OPENVINO
   ov::Tensor input_tensor(ov::element::u8, {1, 416, 416, 3}, input.data);
 
   /// infer
@@ -112,6 +118,11 @@ std::list<Armor> YOLOV8::detect(const cv::Mat & raw_img, int frame_count)
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
   return parse(scale, output, raw_img, frame_count);
+#else
+  (void)input;
+  (void)frame_count;
+  throw std::runtime_error("YOLOV8 requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::list<Armor> YOLOV8::parse(

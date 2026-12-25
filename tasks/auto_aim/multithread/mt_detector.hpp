@@ -3,7 +3,9 @@
 
 #include <chrono>
 #include <opencv2/opencv.hpp>
+#ifdef SP_WITH_OPENVINO
 #include <openvino/openvino.hpp>
+#endif
 #include <tuple>
 
 #include "tasks/auto_aim/yolos/yolov5.hpp"
@@ -27,14 +29,18 @@ public:
   std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop();
 
 private:
+#ifdef SP_WITH_OPENVINO
   ov::Core core_;
   ov::CompiledModel compiled_model_;
+#endif
   std::string device_;
   YOLO yolo_;
 
+#ifdef SP_WITH_OPENVINO
   tools::ThreadSafeQueue<
     std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest>>
     queue_{16, [] { tools::logger()->debug("[MultiThreadDetector] queue is full!"); }};
+#endif
 };
 
 }  // namespace multithread

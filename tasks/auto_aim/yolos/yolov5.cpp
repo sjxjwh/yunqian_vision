@@ -6,6 +6,7 @@
 #include <fmt/chrono.h>
 
 #include <cmath>
+#include <stdexcept>
 #include <yaml-cpp/yaml.h>
 
 #include <filesystem>
@@ -91,6 +92,7 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   if (trt_) return;  // TensorRT 路径不需要 OpenVINO
 #endif
 
+#ifdef SP_WITH_OPENVINO
   auto model = core_.read_model(model_path_);
   ov::preprocess::PrePostProcessor ppp(model);
   auto & input = ppp.input();
@@ -124,6 +126,10 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
       model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
   }
   infer_request_ = compiled_model_.create_infer_request();
+#else
+  throw std::runtime_error(
+    "YOLOV5 requires OpenVINO or a valid TensorRT engine (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
@@ -211,6 +217,7 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
   }
 #endif
 
+#ifdef SP_WITH_OPENVINO
   ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
 
   // infer
@@ -223,6 +230,12 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
   return parse(scale, output, raw_img, frame_count);
+#else
+  (void)input;
+  (void)frame_count;
+  throw std::runtime_error(
+    "YOLOV5 requires OpenVINO or TensorRT (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::list<Armor> YOLOV5::parse(

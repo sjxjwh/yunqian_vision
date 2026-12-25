@@ -4,7 +4,9 @@
 #include <chrono>
 #include <list>
 #include <opencv2/opencv.hpp>
+#ifdef SP_WITH_OPENVINO
 #include <openvino/openvino.hpp>
+#endif
 #include <string>
 #include <vector>
 
@@ -40,9 +42,11 @@ private:
   const float score_threshold_ = 0.7;
   double min_confidence_, binary_threshold_;
 
+#ifdef SP_WITH_OPENVINO
   ov::Core core_;
   ov::CompiledModel compiled_model_;
   ov::InferRequest infer_request_;
+#endif
 
 #ifdef SP_WITH_TENSORRT
   // Jetson 上用 TensorRT 推理（配置了 trt_engine_path 时生效），否则走 OpenVINO

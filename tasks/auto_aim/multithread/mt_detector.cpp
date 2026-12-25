@@ -1,5 +1,6 @@
 #include "mt_detector.hpp"
 
+#include <stdexcept>
 #include <yaml-cpp/yaml.h>
 
 namespace auto_aim
@@ -10,6 +11,7 @@ namespace multithread
 MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool debug)
 : yolo_(config_path, debug)
 {
+#ifdef SP_WITH_OPENVINO
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
   auto model_path = yaml[yolo_name + "_model_path"].as<std::string>();
@@ -38,10 +40,15 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
 
   tools::logger()->info("[MultiThreadDetector] initialized !");
+#else
+  throw std::runtime_error(
+    "MultiThreadDetector requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
 {
+#ifdef SP_WITH_OPENVINO
   auto x_scale = static_cast<double>(640) / img.rows;
   auto y_scale = static_cast<double>(640) / img.cols;
   auto scale = std::min(x_scale, y_scale);
@@ -60,10 +67,17 @@ void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_poin
   infer_request.set_input_tensor(input_tensor);
   infer_request.start_async();
   queue_.push({img.clone(), t, std::move(infer_request)});
+#else
+  (void)img;
+  (void)t;
+  throw std::runtime_error(
+    "MultiThreadDetector requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadDetector::pop()
 {
+#ifdef SP_WITH_OPENVINO
   auto [img, t, infer_request] = queue_.pop();
   infer_request.wait();
 
@@ -77,11 +91,16 @@ std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadD
   auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
 
   return {std::move(armors), t};
+#else
+  throw std::runtime_error(
+    "MultiThreadDetector requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point>
 MultiThreadDetector::debug_pop()
 {
+#ifdef SP_WITH_OPENVINO
   auto [img, t, infer_request] = queue_.pop();
   infer_request.wait();
 
@@ -95,6 +114,10 @@ MultiThreadDetector::debug_pop()
   auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
 
   return {img, std::move(armors), t};
+#else
+  throw std::runtime_error(
+    "MultiThreadDetector requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 }  // namespace multithread

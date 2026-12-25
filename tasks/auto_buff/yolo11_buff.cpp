@@ -1,11 +1,14 @@
 #include "yolo11_buff.hpp"
 
+#include <stdexcept>
+
 const double ConfidenceThreshold = 0.7f;
 const double IouThreshold = 0.4f;
 namespace auto_buff
 {
 YOLO11_BUFF::YOLO11_BUFF(const std::string & config)
 {
+#ifdef SP_WITH_OPENVINO
   auto yaml = YAML::LoadFile(config);
   std::string model_path = yaml["model"].as<std::string>();
   model = core.read_model(model_path);
@@ -17,10 +20,15 @@ YOLO11_BUFF::YOLO11_BUFF(const std::string & config)
   // 获取模型输入节点
   input_tensor = infer_request.get_input_tensor();
   input_tensor.set_shape({1, 3, 640, 640});
+#else
+  (void)config;
+  throw std::runtime_error("YOLO11_BUFF requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::vector<YOLO11_BUFF::Object> YOLO11_BUFF::get_multicandidateboxes(cv::Mat & image)
 {
+#ifdef SP_WITH_OPENVINO
   const int64 start = cv::getTickCount();  // 设置模型输入
 
   /// 预处理
@@ -142,10 +150,15 @@ std::vector<YOLO11_BUFF::Object> YOLO11_BUFF::get_multicandidateboxes(cv::Mat & 
   //         save("save", image);
   // #endif
   return object_result;
+#else
+  (void)image;
+  throw std::runtime_error("YOLO11_BUFF requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 std::vector<YOLO11_BUFF::Object> YOLO11_BUFF::get_onecandidatebox(cv::Mat & image)
 {
+#ifdef SP_WITH_OPENVINO
   const int64 start = cv::getTickCount();  // 设置模型输入
 
   /// 预处理
@@ -228,6 +241,10 @@ std::vector<YOLO11_BUFF::Object> YOLO11_BUFF::get_onecandidatebox(cv::Mat & imag
     image, cv::format("FPS: %.2f", 1.0 / t), cv::Point(20, 40), cv::FONT_HERSHEY_PLAIN, 2.0,
     cv::Scalar(255, 0, 0), 2, 8);
   return object_result;
+#else
+  (void)image;
+  throw std::runtime_error("YOLO11_BUFF requires OpenVINO (build with -DWITH_OPENVINO=ON)");
+#endif
 }
 
 void YOLO11_BUFF::convert(
@@ -238,6 +255,7 @@ void YOLO11_BUFF::convert(
   if (BGR2RGB) cv::cvtColor(output, output, cv::COLOR_BGR2RGB);
 }
 
+#ifdef SP_WITH_OPENVINO
 float YOLO11_BUFF::fill_tensor_data_image(ov::Tensor & input_tensor, const cv::Mat & input_image) const
 {
   /// letterbox变换: 不改变宽高比(aspect ratio), 将input_image缩放并放置到blob_image左上角
@@ -309,6 +327,7 @@ void YOLO11_BUFF::printInputAndOutputsInfo(const ov::Model & network)
     std::cout << "        output shape: " << shape << std::endl;
   }
 }
+#endif
 
 void YOLO11_BUFF::save(const std::string & programName, const cv::Mat & image)
 {

@@ -6,7 +6,9 @@
 #include <cmath>
 #include <list>
 #include <opencv2/opencv.hpp>
+#ifdef SP_WITH_OPENVINO
 #include <openvino/openvino.hpp>
+#endif
 #include <string>
 #include <vector>
 
@@ -62,9 +64,11 @@ private:
     logit_threshold_ = std::log(score_threshold_ / (1.0f - score_threshold_));
   }
 
+#ifdef SP_WITH_OPENVINO
   ov::Core core_;
   ov::CompiledModel compiled_model_;
   ov::InferRequest infer_request_;
+#endif
 
 #ifdef SP_WITH_TENSORRT
   // Jetson 上用 TensorRT 推理（配置了 trt_engine_path 时生效），否则走 OpenVINO
