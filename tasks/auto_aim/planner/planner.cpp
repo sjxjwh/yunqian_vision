@@ -663,14 +663,46 @@ bool Planner::check_ballistic_hit(
       const Eigen::Matrix2d A_xy = A_loc.leftCols<2>();
       if (active_self_motion_.has_cov_va) {
         const double T_b = std::max(0.0, fly_time + fire_latency_s_);
-        Eigen::Matrix<double, 3, 6> J_b = Eigen::Matrix<double, 3, 6>::Zero();
-        J_b.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
-        J_b.block<3, 3>(0, 3) = (0.5 * T_b * T_b) * Eigen::Matrix3d::Identity();
-        Eigen::Matrix3d cov_disp =
-          J_b * active_self_motion_.cov_va * J_b.transpose();
-        const double t5 = T_b * T_b * T_b * T_b * T_b;
-        cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
-                    Eigen::Matrix3d::Identity();
+        Eigen::Matrix3d cov_disp = Eigen::Matrix3d::Zero();
+        if (active_self_motion_.acc_tau_s > 1e-4) {
+          const double lam = 1.0 / active_self_motion_.acc_tau_s;
+          const double x = lam * T_b;
+          const double coeff_a =
+            (x < 1e-3) ? (0.5 * T_b * T_b * (1.0 - x / 3.0 + x * x / 12.0))
+                       : ((x + std::expm1(-x)) / (lam * lam));
+          Eigen::Matrix<double, 3, 6> J_ou = Eigen::Matrix<double, 3, 6>::Zero();
+          J_ou.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
+          J_ou.block<3, 3>(0, 3) = coeff_a * Eigen::Matrix3d::Identity();
+          cov_disp = J_ou * active_self_motion_.cov_va * J_ou.transpose();
+          const double q_b = std::max(0.0, active_self_motion_.jerk_psd);
+          double q_var = 0.0;
+          if (x < 0.1) {
+            double s = -2024.0 / 479001600.0;
+            s = 1002.0 / 39916800.0 + x * s;
+            s = -492.0 / 3628800.0 + x * s;
+            s = 238.0 / 362880.0 + x * s;
+            s = -1.0 / 360.0 + x * s;
+            s = 5.0 / 504.0 + x * s;
+            s = -1.0 / 36.0 + x * s;
+            s = 1.0 / 20.0 + x * s;
+            const double t2 = T_b * T_b;
+            q_var = q_b * t2 * t2 * T_b * s;
+          } else {
+            const double ex = std::exp(-x);
+            const double f =
+              x * x * x / 3.0 - x * x + x - 2.0 * x * ex - 0.5 * std::expm1(-2.0 * x);
+            q_var = q_b / std::pow(lam, 5) * std::max(0.0, f);
+          }
+          cov_disp += q_var * Eigen::Matrix3d::Identity();
+        } else {
+          Eigen::Matrix<double, 3, 6> J_b = Eigen::Matrix<double, 3, 6>::Zero();
+          J_b.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
+          J_b.block<3, 3>(0, 3) = (0.5 * T_b * T_b) * Eigen::Matrix3d::Identity();
+          cov_disp = J_b * active_self_motion_.cov_va * J_b.transpose();
+          const double t5 = T_b * T_b * T_b * T_b * T_b;
+          cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
+                      Eigen::Matrix3d::Identity();
+        }
         // 使用完整 2x3 斜投影 A_loc * cov_disp * A_loc^T，兼容 RMUC 斜坡非零 roll/pitch 时的
         // Z 方向位移方差与 XZ/YZ 交叉协方差。
         Sigma_loc.noalias() += A_loc * cov_disp * A_loc.transpose();

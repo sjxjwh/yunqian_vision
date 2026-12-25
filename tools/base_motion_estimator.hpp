@@ -39,6 +39,9 @@ struct BaseMotionConfig
 {
   // 连续白噪声 jerk 功率谱密度 (m^2 / s^5)
   double jerk_psd = 120.0;
+  // Singer/OU 加速度相关时间 τ_a (s)；<= 0 时退化为纯白噪声 jerk (T^5)，
+  // > 0 时自然完成短时 T^5 -> 长时 T^3 过渡，抑制远距前瞻协方差爆炸。
+  double acc_tau_s = 0.0;
   // 默认速度观测噪声方差 (m/s)^2
   double default_vel_var = 0.04 * 0.04;
   // 默认加速度观测噪声方差 (m/s^2)^2（例如 6 轴 IMU 去重力后的线性加速度）
@@ -77,6 +80,13 @@ public:
     int64_t ts_ns, const Eigen::Vector3d & vel_W,
     const Eigen::Matrix3d & cov_v = Eigen::Matrix3d::Zero(), bool slip_detected = false);
 
+  // 融合车体系 2D 平面速度观测 (vx_B, vy_B)，可选附加车体法向无滑移软约束 (v_{B,z} ≈ 0, var = normal_vel_var)。
+  // 通过 R_WB 映射至世界系，兼容 RMUC 斜坡：不会错误假设世界系 v_{W,z} = 0。
+  bool update_velocity_body_2d(
+    int64_t ts_ns, const Eigen::Quaterniond & q_WB, const Eigen::Vector2d & vel_B_xy,
+    const Eigen::Matrix2d & cov_v_B = Eigen::Matrix2d::Zero(), bool slip_detected = false,
+    double normal_vel_var = 0.08 * 0.08);
+
   // 融合已去重力的世界系线加速度观测（如 6 轴 IMU 旋转并扣重力后）。
   bool update_acceleration(
     int64_t ts_ns, const Eigen::Vector3d & acc_W,
@@ -100,8 +110,9 @@ public:
     double dt, Eigen::Vector3d & disp_out, Eigen::Matrix3d & cov_out) const;
 
   // 仅给出外部联合协方差时的严格线性传播工具（供 Planner 等无状态模块复用）。
+  // acc_tau_s > 0 时使用 Singer/OU 过程噪声（短时 T^5 -> 长时 T^3）。
   static Eigen::Matrix3d propagate_displacement_cov(
-    const Matrix6d & cov_va, double dt, double jerk_psd);
+    const Matrix6d & cov_va, double dt, double jerk_psd, double acc_tau_s = 0.0);
 
 private:
   void propagate_step(double dt);

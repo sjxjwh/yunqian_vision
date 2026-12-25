@@ -103,6 +103,7 @@ struct SelfMotion
   bool has_cov_va = false;                                     // 是否携带来自 BaseMotionEstimator 的联合协方差 P_va
   Eigen::Matrix<double, 6, 6> cov_va = Eigen::Matrix<double, 6, 6>::Zero();  // 误差顺序 [dv_W, da_W]
   double jerk_psd = 120.0;                                     // 连续白噪声 jerk 功率谱密度 (m^2/s^5)
+  double acc_tau_s = 0.0;                                      // Singer/OU 加速度相关时间 τ_a (s)，<=0 为纯 Jerk
 };
 
 struct MotorTNConfig

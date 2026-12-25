@@ -110,6 +110,38 @@ int main()
     std::cout << "[PASS] Test 3: non-monotonic ts guard & slip robustness" << std::endl;
   }
 
+  // Test 4: 2D 车体系轮速观测（斜坡 15° 兼容，不错误置零世界系 vz）
+  {
+    tools::BaseMotionEstimator est;
+    const double pitch = 15.0 * M_PI / 180.0;
+    const Eigen::Quaterniond q_WB(Eigen::AngleAxisd(-pitch, Eigen::Vector3d::UnitY()));
+    const Eigen::Vector2d v_B_xy(2.0, 0.0);
+    const Eigen::Vector3d v_W_expected = q_WB.toRotationMatrix() * Eigen::Vector3d(2.0, 0.0, 0.0);
+    for (int k = 0; k < 20; ++k) {
+      CHECK(est.update_velocity_body_2d(k * 10000000LL, q_WB, v_B_xy));
+    }
+    const auto s = est.estimate();
+    CHECK((s.velocity_W - v_W_expected).norm() < 0.05);
+    CHECK(std::abs(s.velocity_W.z()) > 0.4);  // 坡道爬升非零 vz 必须被正确保留
+    std::cout << "[PASS] Test 4: 2D body-frame wheel vel on 15 deg slope" << std::endl;
+  }
+
+  // Test 5: Singer/OU 模型在短时逼近 T^5/20，长时显著抑制 T^5 爆炸
+  {
+    const tools::BaseMotionEstimator::Matrix6d P0 = tools::BaseMotionEstimator::Matrix6d::Zero();
+    const double q = 75.0;
+    const auto cov_j_short = tools::BaseMotionEstimator::propagate_displacement_cov(P0, 0.001, q, 0.0);
+    const auto cov_ou_short = tools::BaseMotionEstimator::propagate_displacement_cov(P0, 0.001, q, 0.10);
+    CHECK(std::abs(cov_ou_short(0, 0) - cov_j_short(0, 0)) < cov_j_short(0, 0) * 0.05);
+
+    const auto cov_j_far = tools::BaseMotionEstimator::propagate_displacement_cov(P0, 0.25, q, 0.0);
+    const auto cov_ou_far = tools::BaseMotionEstimator::propagate_displacement_cov(P0, 0.25, q, 0.10);
+    CHECK(cov_ou_far(0, 0) < cov_j_far(0, 0) * 0.40);
+    std::cout << "[PASS] Test 5: Singer/OU T^5 -> T^3 variance bound (0.25s: "
+              << std::sqrt(cov_j_far(0, 0)) * 1000.0 << "mm -> "
+              << std::sqrt(cov_ou_far(0, 0)) * 1000.0 << "mm)" << std::endl;
+  }
+
   std::cout << "ALL BASE MOTION ESTIMATOR TESTS PASSED!" << std::endl;
   return 0;
 }
