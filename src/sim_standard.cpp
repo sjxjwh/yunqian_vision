@@ -504,6 +504,7 @@ int main(int argc, char * argv[])
     Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
     Eigen::Vector3d self_vel{0, 0, 0};
     Eigen::Vector3d chassis_rpy{0, 0, 0};
+    double chassis_wz = 0.0;
     std::optional<auto_aim::Target> target;
     tools::ViewerFrame view_base;
     cv::Mat img;
@@ -569,6 +570,7 @@ int main(int argc, char * argv[])
         Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
         Eigen::Vector3d self_vel{0, 0, 0};
         Eigen::Vector3d chassis_rpy{0, 0, 0};
+        double chassis_wz = 0.0;
         std::optional<auto_aim::Target> opt_target;
         tools::ViewerFrame view;
         cv::Mat pub_img;
@@ -595,6 +597,7 @@ int main(int argc, char * argv[])
             muzzle_in_gimbal = shared.muzzle_in_gimbal;
             self_vel = shared.self_vel;
             chassis_rpy = shared.chassis_rpy;
+            chassis_wz = shared.chassis_wz;
             opt_target = shared.target;
             view = shared.view_base;
             armor_count = shared.armor_count;
@@ -638,6 +641,7 @@ int main(int argc, char * argv[])
           self_motion.roll = gimbal_ypr[2];
           self_motion.pitch = chassis_rpy[1];
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
+          self_motion.chassis_wz = chassis_wz;
           auto plan = planner->plan(opt_target, bullet_speed, fire_yp, frame_age_s, self_motion);
 
           io::Command command{plan.control, plan.fire, plan.yaw, plan.pitch};
@@ -676,7 +680,7 @@ int main(int argc, char * argv[])
             std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
           gimbal.send(
             command, distance, wall_now_ns, plan.yaw_vel, plan.yaw_acc, plan.pitch_vel,
-            plan.pitch_acc, Eigen::Vector2d(muzzle_ypr[0], muzzle_ypr[1]));
+            plan.pitch_acc, Eigen::Vector2d(muzzle_ypr[0], muzzle_ypr[1]), chassis_wz);
 
           if (gimbal_log.is_open()) {
             const bool new_meas = (gen != last_logged_gen);
@@ -1002,10 +1006,12 @@ int main(int argc, char * argv[])
     last_muzzle_ypr = muzzle_ypr;
     last_rate_ts_ns = camera.timestamp_ns();
 
+    const Eigen::Vector3d self_vel = camera.chassis_vel_world();
+
     if (corrector) {
-      // 实机同源：每帧把当前 muzzle 姿态推入历史缓冲；launch_count 跳变时由 AimCorrector
-      // 按 fire_delay 回溯出膛瞬间姿态，不再用"发现跳变那一帧"的姿态冒充出膛姿态。
-      corrector->push_pose(img_sim_tp, R_muzzle2world, corrector_origin);
+      // 实机同源：每帧把当前 muzzle 姿态与世界系速度推入历史缓冲；launch_count 跳变时由 AimCorrector
+      // 按 fire_delay 回溯出膛瞬间姿态与速度，并做动基座位移梯形积分补偿。
+      corrector->push_pose(img_sim_tp, R_muzzle2world, corrector_origin, self_vel);
       {
         Eigen::Vector3d dbg_odom = camera.gimbal_in_world();
         camera.client().peek_odom_pos(dbg_odom);
@@ -1039,8 +1045,8 @@ int main(int argc, char * argv[])
     }
 
     const auto t_det0 = std::chrono::steady_clock::now();
-    const Eigen::Vector3d self_vel = camera.chassis_vel_world();
     const Eigen::Vector3d chassis_rpy = camera.chassis_rpy();
+    const double chassis_wz = camera.chassis_wz();
     const cv::Rect focus_roi = tracker.focus_roi(img.size(), timestamp, self_vel);
     auto armors = detector.detect(img, focus_roi);
     const auto t_det1 = std::chrono::steady_clock::now();
@@ -1179,6 +1185,7 @@ int main(int argc, char * argv[])
         shared.muzzle_in_gimbal = R_muzzle2world.transpose() * muzzle_origin;
         shared.self_vel = self_vel;
         shared.chassis_rpy = chassis_rpy;
+        shared.chassis_wz = chassis_wz;
         shared.target = targets.empty() ? std::nullopt : std::optional<auto_aim::Target>(targets.front());
         shared.view_base = std::move(view);
         shared.img = pub_frame;
@@ -1220,7 +1227,8 @@ int main(int argc, char * argv[])
         sim_plates.push_back(p);
       }
     }
-    gimbal.send(command, distance, camera.timestamp_ns());
+    gimbal.send(
+      command, distance, camera.timestamp_ns(), 0.0, 0.0, 0.0, 0.0, std::nullopt, chassis_wz);
 
     if (gimbal_log.is_open()) {
       tools::GimbalLogSample sample;

@@ -254,6 +254,8 @@ Eigen::Vector3d SimCamera::chassis_vel_world() const { return latest_.chassis_ve
 
 Eigen::Vector3d SimCamera::chassis_rpy() const { return latest_.chassis_rpy; }
 
+double SimCamera::chassis_wz() const { return latest_.chassis_wz; }
+
 uint64_t SimCamera::frame_seq() const { return latest_.seq; }
 
 uint64_t SimCamera::timestamp_ns() const { return latest_.timestamp_ns; }
@@ -267,7 +269,7 @@ SimGimbal::SimGimbal(talos::ShmClient & client, const std::string & config_path)
 
 void SimGimbal::send(
   const Command & command, double distance_m, uint64_t timestamp_ns, double yaw_vel, double yaw_acc,
-  double pitch_vel, double pitch_acc, std::optional<Eigen::Vector2d> meas_yp)
+  double pitch_vel, double pitch_acc, std::optional<Eigen::Vector2d> meas_yp, double chassis_wz)
 {
   talos::GimbalCmd cmd{};
   cmd.timestamp_ns = timestamp_ns;
@@ -288,7 +290,7 @@ void SimGimbal::send(
       gimbal_model_.reset((*meas_yp)[0], (*meas_yp)[1], timestamp_ns);
     }
     const Eigen::Vector2d sim_yp = gimbal_model_.step(
-      command.yaw, yaw_vel, yaw_acc, command.pitch, pitch_vel, pitch_acc, timestamp_ns);
+      command.yaw, yaw_vel, yaw_acc, command.pitch, pitch_vel, pitch_acc, timestamp_ns, chassis_wz);
     out_yaw = sim_yp[0];
     out_pitch = sim_yp[1];
   }

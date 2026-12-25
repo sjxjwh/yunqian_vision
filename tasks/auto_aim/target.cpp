@@ -138,7 +138,7 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
     }
   }
   if (dt > 0.03 && name != ArmorName::outpost && trans_predictor_.enabled()) {
-    const TransPrediction tp = trans_predictor_.predict(dt, p_before, v_before);
+    const TransPrediction tp = trans_predictor_.predict(dt, p_before + self_disp_, v_before);
     if (tp.active) {
       ekf_.x[0] = p_before.x() + tp.dp.x() - self_vel.x() * dt;
       ekf_.x[2] = p_before.y() + tp.dp.y() - self_vel.y() * dt;
@@ -196,7 +196,7 @@ void Target::predict_mean_only(double dt, const Eigen::Vector3d & self_vel)
     }
   }
   if (std::abs(dt) > 1e-4 && name != ArmorName::outpost && trans_predictor_.enabled()) {
-    const TransPrediction tp = trans_predictor_.predict(dt, p_before, v_before);
+    const TransPrediction tp = trans_predictor_.predict(dt, p_before + self_disp_, v_before);
     if (tp.active) {
       ekf_.x[0] = p_before.x() + tp.dp.x() - self_vel.x() * dt;
       ekf_.x[2] = p_before.y() + tp.dp.y() - self_vel.y() * dt;
@@ -305,6 +305,7 @@ void Target::predict_ekf(double dt, const Eigen::Vector3d & self_vel)
     this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
 
   ekf_.predict(F, Q, f);
+  self_disp_ += self_vel.head<2>() * dt;
 }
 
 bool Target::update(Armor & armor, const Solver & solver)
@@ -627,8 +628,11 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
     const double t_sec = std::chrono::duration<double>(t_.time_since_epoch()).count();
     Eigen::Matrix2d cov_p;
     cov_p << ekf_.P(0, 0), ekf_.P(0, 2), ekf_.P(2, 0), ekf_.P(2, 2);
+    // 传入惯性世界系位置（还原自身累计水平位移 self_disp_），与惯性速度 [vx, vy] 物理自洽，
+    // 避免我方横移/跑打被 TranslationPredictor 误拟合为敌方平动并双重扣除导致脱靶。
     trans_predictor_.update(
-      t_sec, {ekf_.x[0], ekf_.x[2]}, {ekf_.x[1], ekf_.x[3]}, ekf_.x[6], ekf_.x[7], cov_p);
+      t_sec, {ekf_.x[0] + self_disp_.x(), ekf_.x[2] + self_disp_.y()}, {ekf_.x[1], ekf_.x[3]},
+      ekf_.x[6], ekf_.x[7], cov_p);
   }
 
   if (adaptive_spin_mode_ >= 1 && name != ArmorName::outpost && update_count_ >= 15) {

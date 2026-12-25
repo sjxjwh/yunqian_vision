@@ -1,6 +1,7 @@
 #include "planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -93,6 +94,69 @@ bool segment_hits_cylinder(
   return true;
 }
 }  // namespace
+std::pair<double, double> Planner::motor_torque_bounds(
+  const MotorTNConfig & c, double omega_m, double voltage_ratio)
+{
+  const double K = c.tau_peak / (c.omega_max - c.omega_corner);
+  const double omega_zero = voltage_ratio * c.omega_max;
+  // 双侧夹紧保证深度超速区连续饱和到最大制动转矩（与 SimGimbalModel 一致，避免空集）
+  const double tau_lo = std::clamp(-K * (omega_zero + omega_m), -c.tau_peak, c.tau_peak);
+  const double tau_hi = std::clamp(K * (omega_zero - omega_m), -c.tau_peak, c.tau_peak);
+  return {tau_lo, tau_hi};
+}
+
+double Planner::motor_friction_torque(const MotorTNConfig & c, double omega_m)
+{
+  return c.tau_c * std::tanh(omega_m / c.omega_eps) + c.viscous_B * omega_m;
+}
+
+bool Planner::yaw_tn_accel_bounds(
+  const MotorTNConfig & c, double alpha_max_cfg, double omega_m_lo, double omega_m_hi,
+  double voltage_ratio, double & u_min_out, double & u_max_out)
+{
+  if (!c.enabled) {
+    u_min_out = -alpha_max_cfg;
+    u_max_out = alpha_max_cfg;
+    return true;
+  }
+
+  if (
+    !std::isfinite(c.inertia) || c.inertia <= 0.0 || !std::isfinite(c.tau_peak) ||
+    c.tau_peak <= 0.0 || !std::isfinite(c.omega_corner) || c.omega_corner < 0.0 ||
+    !std::isfinite(c.omega_max) || c.omega_max <= c.omega_corner || !std::isfinite(c.omega_eps) ||
+    c.omega_eps <= 0.0 || !std::isfinite(c.eta) || c.eta <= 0.0 || c.eta > 1.0 ||
+    !std::isfinite(c.tau_c) || c.tau_c < 0.0 || !std::isfinite(c.viscous_B) || c.viscous_B < 0.0 ||
+    !std::isfinite(c.tau_reserve) || c.tau_reserve < 0.0 || !std::isfinite(c.omega_base_err) ||
+    c.omega_base_err < 0.0 || !std::isfinite(alpha_max_cfg) || alpha_max_cfg < 0.0 ||
+    !std::isfinite(omega_m_lo) || !std::isfinite(omega_m_hi) || omega_m_lo > omega_m_hi ||
+    !std::isfinite(voltage_ratio) || voltage_ratio <= 0.0) {
+    return false;
+  }
+
+  const auto t_lo = motor_torque_bounds(c, omega_m_lo, voltage_ratio);
+  const auto t_hi = motor_torque_bounds(c, omega_m_hi, voltage_ratio);
+  if (t_lo.first > t_lo.second || t_hi.first > t_hi.second) return false;
+
+  const double L = (t_lo.first - motor_friction_torque(c, omega_m_lo) + c.tau_reserve) / c.inertia;
+  const double U = (t_hi.second - motor_friction_torque(c, omega_m_hi) - c.tau_reserve) / c.inertia;
+  if (!std::isfinite(L) || !std::isfinite(U) || L > U) return false;
+
+  const double center = std::clamp(0.0, L, U);
+  const double L_s = center + c.eta * (L - center);
+  const double U_s = center + c.eta * (U - center);
+
+  double u_min = std::max(-alpha_max_cfg, L_s);
+  double u_max = std::min(alpha_max_cfg, U_s);
+  if (u_min > u_max) {
+    const double rec = std::clamp(0.0, L, U);
+    u_min = rec;
+    u_max = rec;
+  }
+  u_min_out = u_min;
+  u_max_out = u_max;
+  return true;
+}
+
 Planner::Planner(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -893,8 +957,100 @@ Plan Planner::plan_impl(
     warm_start_axis(yaw_solver_, can_warm, d_yaw0_norm, x0_norm);
     tiny_set_x0(yaw_solver_, x0_norm);
     yaw_solver_->work->Xref = xref_norm;
+    if (yaw_tn_cfg_.enabled) {
+      constexpr int M = HORIZON - 1;
+      const double omega_init =
+        (has_prev_gimbal_ && std::isfinite(gimbal_vel_filt_[0])) ? gimbal_vel_filt_[0] : traj(1, 0);
+      double omega_nom = omega_init;
+      std::array<double, M> omega_nom_prof{};
+      for (int k = 0; k < M; ++k) {
+        omega_nom_prof[k] = omega_nom;
+        const double w_lo = omega_nom - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_nom + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_k = -max_yaw_acc_;
+        double U_k = max_yaw_acc_;
+        if (!yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_k, U_k)) {
+          L_k = -max_yaw_acc_;
+          U_k = max_yaw_acc_;
+        }
+        yaw_solver_->work->u_min(0, k) = L_k / kAccScale;
+        yaw_solver_->work->u_max(0, k) = U_k / kAccScale;
+        const double a_seed =
+          can_warm ? (yaw_solver_->work->u(0, k) * kAccScale) : ((traj(1, k + 1) - omega_nom) / DT);
+        const double a_feas = std::clamp(a_seed, L_k, U_k);
+        omega_nom += DT * a_feas;
+      }
+      tiny_solve(yaw_solver_);
+
+      double omega_sol = omega_init;
+      std::array<double, M> omega_sol_prof{};
+      double max_viol = 0.0;
+      for (int k = 0; k < M; ++k) {
+        omega_sol_prof[k] = omega_sol;
+        const double w_lo = omega_sol - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_sol + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_chk = -max_yaw_acc_;
+        double U_chk = max_yaw_acc_;
+        if (!yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_chk,
+              U_chk)) {
+          L_chk = -max_yaw_acc_;
+          U_chk = max_yaw_acc_;
+        }
+        const double u_k = yaw_solver_->work->u(0, k) * kAccScale;
+        if (u_k < L_chk) max_viol = std::max(max_viol, L_chk - u_k);
+        if (u_k > U_chk) max_viol = std::max(max_viol, u_k - U_chk);
+        omega_sol += DT * u_k;
+      }
+      if (max_viol > 15.0) {
+        for (int k = 0; k < M; ++k) {
+          const double omega_blend = 0.3 * omega_nom_prof[k] + 0.7 * omega_sol_prof[k];
+          const double w_lo =
+            omega_blend - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+          const double w_hi =
+            omega_blend + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+          double L_k = -max_yaw_acc_;
+          double U_k = max_yaw_acc_;
+          if (!yaw_tn_accel_bounds(
+                yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_k,
+                U_k)) {
+            L_k = -max_yaw_acc_;
+            U_k = max_yaw_acc_;
+          }
+          yaw_solver_->work->u_min(0, k) = L_k / kAccScale;
+          yaw_solver_->work->u_max(0, k) = U_k / kAccScale;
+        }
+        tiny_solve(yaw_solver_);
+      }
+      // 最终求解后前向复核：对离散节点上仍轻微越界的加速度做物理包络裁剪修复
+      double omega_chk = omega_init;
+      for (int k = 0; k < M; ++k) {
+        const double w_lo = omega_chk - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_chk + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_fin = -max_yaw_acc_;
+        double U_fin = max_yaw_acc_;
+        double a_k = yaw_solver_->work->u(0, k) * kAccScale;
+        if (!std::isfinite(a_k)) a_k = 0.0;
+        if (yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_fin,
+              U_fin)) {
+          const double a_safe = std::clamp(a_k, L_fin, U_fin);
+          yaw_solver_->work->u(0, k) = a_safe / kAccScale;
+          omega_chk += DT * a_safe;
+        } else {
+          // 物理/鲁棒不可行时不静默放开为全对称限幅，保持零加速保守回退
+          yaw_solver_->work->u(0, k) = 0.0;
+        }
+      }
+    } else {
+      const double u_lim = max_yaw_acc_ / kAccScale;
+      yaw_solver_->work->u_min.setConstant(-u_lim);
+      yaw_solver_->work->u_max.setConstant(u_lim);
+      tiny_solve(yaw_solver_);
+    }
   }
-  tiny_solve(yaw_solver_);
+  if (use_yaw_plant_) tiny_solve(yaw_solver_);
 
   // 4. Solve pitch
   double pitch_u_lo = -1e9, pitch_u_hi = 1e9;
@@ -1135,6 +1291,22 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
   auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
+  max_yaw_acc_ = max_yaw_acc;
+  yaw_tn_cfg_ = MotorTNConfig{};
+  if (yaml["yaw_motor_tn"] && yaml["yaw_motor_tn"].IsMap()) {
+    const auto tn = yaml["yaw_motor_tn"];
+    if (tn["enabled"]) yaw_tn_cfg_.enabled = tn["enabled"].as<bool>();
+    if (tn["inertia"]) yaw_tn_cfg_.inertia = tn["inertia"].as<double>();
+    if (tn["tau_peak"]) yaw_tn_cfg_.tau_peak = tn["tau_peak"].as<double>();
+    if (tn["omega_corner"]) yaw_tn_cfg_.omega_corner = tn["omega_corner"].as<double>();
+    if (tn["omega_max"]) yaw_tn_cfg_.omega_max = tn["omega_max"].as<double>();
+    if (tn["tau_c"]) yaw_tn_cfg_.tau_c = tn["tau_c"].as<double>();
+    if (tn["viscous_B"]) yaw_tn_cfg_.viscous_B = tn["viscous_B"].as<double>();
+    if (tn["omega_eps"]) yaw_tn_cfg_.omega_eps = tn["omega_eps"].as<double>();
+    if (tn["eta"]) yaw_tn_cfg_.eta = tn["eta"].as<double>();
+    if (tn["tau_reserve"]) yaw_tn_cfg_.tau_reserve = tn["tau_reserve"].as<double>();
+    if (tn["omega_base_err"]) yaw_tn_cfg_.omega_base_err = tn["omega_base_err"].as<double>();
+  }
   auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
   auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
 

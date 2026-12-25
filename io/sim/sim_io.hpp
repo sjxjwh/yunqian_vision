@@ -63,6 +63,7 @@ public:
   // 底盘在 ROS 世界系的瞬时线速度 (m/s) 与欧拉角 [roll, pitch, yaw] (rad)
   Eigen::Vector3d chassis_vel_world() const;
   Eigen::Vector3d chassis_rpy() const;
+  double chassis_wz() const;
 
   uint64_t frame_seq() const;
 
@@ -120,7 +121,7 @@ public:
   void send(
     const Command & command, double distance_m, uint64_t timestamp_ns, double yaw_vel = 0.0,
     double yaw_acc = 0.0, double pitch_vel = 0.0, double pitch_acc = 0.0,
-    std::optional<Eigen::Vector2d> meas_yp = std::nullopt);
+    std::optional<Eigen::Vector2d> meas_yp = std::nullopt, double chassis_wz = 0.0);
 
   // 启用 sim_gimbal_model 且处于控制态时，返回 500 Hz 物理模型当前炮口姿态（无渲染帧量化阶梯）。
   std::optional<Eigen::Vector2d> model_yp() const

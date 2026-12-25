@@ -132,6 +132,7 @@ private:
   tools::ExtendedKalmanFilter ekf_;
   SpinPredictor spin_predictor_;
   TranslationPredictor trans_predictor_;
+  Eigen::Vector2d self_disp_ = Eigen::Vector2d::Zero();  // 累计自身世界系水平位移 (m)，用于还原目标惯性位置
   std::chrono::steady_clock::time_point t_;
   std::chrono::steady_clock::time_point last_update_t_;
 

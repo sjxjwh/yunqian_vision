@@ -75,7 +75,32 @@ pub fn vehicle_controls(
     >,
 ) {
     let controller = controller.controlled;
-    let input = controller.movement;
+    let mut input = controller.movement;
+    if input.length_squared() < 1e-6 {
+        static SELF_MOVE_CFG: std::sync::OnceLock<(f32, f32, f32, f32)> =
+            std::sync::OnceLock::new();
+        let &(strafe_amp, strafe_hz, fwd_amp, fwd_hz) = SELF_MOVE_CFG.get_or_init(|| {
+            let env_f32 = |name: &str, default: f32| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(default)
+            };
+            (
+                env_f32("DAEDALUS_SELF_STRAFE_AMP", 0.0),
+                env_f32("DAEDALUS_SELF_STRAFE_HZ", 0.4),
+                env_f32("DAEDALUS_SELF_FWD_AMP", 0.0),
+                env_f32("DAEDALUS_SELF_FWD_HZ", 0.3),
+            )
+        });
+        let t = time.elapsed_secs();
+        if strafe_amp.abs() > 1e-5 {
+            input.x = strafe_amp * (std::f32::consts::TAU * strafe_hz * t).cos();
+        }
+        if fwd_amp.abs() > 1e-5 {
+            input.y = fwd_amp * (std::f32::consts::TAU * fwd_hz * t).cos();
+        }
+    }
     let boost = controller.boost_multiplier();
 
     let (mut forces, &Mass(mass), mut dynamic) = infantry.into_inner();
@@ -92,10 +117,23 @@ pub fn vehicle_controls(
 
     let (mut chassis_transform, mut chassis_data) = chassis.into_inner();
     let spin_speed = config.vehicle.spin_speed_at(time.elapsed_secs());
+    let mut yaw_input = controller.chassis_yaw;
+    if yaw_input.abs() < 1e-6 {
+        static SELF_SPIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let spin = *SELF_SPIN.get_or_init(|| {
+            std::env::var("DAEDALUS_SELF_SPIN")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        });
+        if spin.abs() > 1e-6 {
+            yaw_input = spin;
+        }
+    }
     update_chassis_rotation(
         &mut chassis_transform,
         &mut chassis_data,
-        controller.chassis_yaw,
+        yaw_input,
         controller.chassis_roll,
         controller.chassis_pitch,
         spin_speed,

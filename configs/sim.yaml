@@ -112,6 +112,18 @@ max_fire_rate_hz: 10.0
 max_yaw_acc: 180.0
 Q_yaw: [6.25e6, 625.0]
 R_yaw: [1]
+yaw_motor_tn:
+  enabled: true
+  inertia: 0.0146
+  tau_peak: 6.0
+  omega_corner: 12.0
+  omega_max: 22.0
+  tau_c: 0.08
+  viscous_B: 0.01
+  omega_eps: 0.2
+  eta: 0.85
+  tau_reserve: 0.30
+  omega_base_err: 0.5
 # 双边零相位平滑器下高速段（|omega_rel| >= 0.8 rad/s）按 45° 解析切板（高 DPS / 低跟踪 RMS）；设 false 退回迟滞切板
 analytic_zero_phase_switch: true
 max_pitch_acc: 100
@@ -221,6 +233,8 @@ sim_gimbal_model:
     peak_torque_nm: 12.5      # 电机峰值扭矩 (N*m)
     rated_speed_rpm: 120.0    # 电机额定转速 (rpm)
     no_load_speed_rpm: 200.0  # 电机空载转速 (rpm)
+    omega_corner_radps: 12.0  # 四象限 T-N 拐点相对角速度 (rad/s)
+    omega_max_radps: 22.0     # 四象限 T-N 空载相对角速度 (rad/s)
     max_vel_ref_radps: 16.5   # 对齐 yaw_reference_config.MaxVelocityRadps
     max_acc_ref_radps2: 210.0 # 对齐 yaw_reference_config.MaxAccelerationRadps2
     lqr_gain: [24.00, 0.96, 0.0, 120.00]  # 对齐 gimbal.c 500 Hz LQI 增益
