@@ -480,6 +480,8 @@ int main(int argc, char * argv[])
   ProfileWindow prof;
   Eigen::Vector3d last_gimbal_ypr{0, 0, 0};
   Eigen::Vector3d last_muzzle_ypr{0, 0, 0};
+  Eigen::Vector3d last_self_vel{0, 0, 0};
+  Eigen::Vector3d self_acc_filt{0, 0, 0};
   uint64_t last_rate_ts_ns = 0;
 
   // 100 Hz 独立 MPC 规划与发指令线程（与 src/standard_mpc.cpp 同构，消除视觉帧保持滞后）
@@ -503,6 +505,7 @@ int main(int argc, char * argv[])
     Eigen::Vector3d muzzle_origin{0, 0, 0};
     Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
     Eigen::Vector3d self_vel{0, 0, 0};
+    Eigen::Vector3d self_acc{0, 0, 0};
     Eigen::Vector3d chassis_rpy{0, 0, 0};
     double chassis_wz = 0.0;
     std::optional<auto_aim::Target> target;
@@ -569,6 +572,7 @@ int main(int argc, char * argv[])
         Eigen::Vector3d muzzle_origin;
         Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
         Eigen::Vector3d self_vel{0, 0, 0};
+        Eigen::Vector3d self_acc{0, 0, 0};
         Eigen::Vector3d chassis_rpy{0, 0, 0};
         double chassis_wz = 0.0;
         std::optional<auto_aim::Target> opt_target;
@@ -596,6 +600,7 @@ int main(int argc, char * argv[])
             muzzle_origin = shared.muzzle_origin;
             muzzle_in_gimbal = shared.muzzle_in_gimbal;
             self_vel = shared.self_vel;
+            self_acc = shared.self_acc;
             chassis_rpy = shared.chassis_rpy;
             chassis_wz = shared.chassis_wz;
             opt_target = shared.target;
@@ -638,6 +643,8 @@ int main(int argc, char * argv[])
           const Eigen::Vector2d fire_yp(muzzle_ypr[0], muzzle_ypr[1]);
           auto_aim::SelfMotion self_motion;
           self_motion.vel = self_vel;
+          self_motion.acc = self_acc;
+          self_motion.snapshot_age_s = frame_age_s;
           self_motion.roll = gimbal_ypr[2];
           self_motion.pitch = chassis_rpy[1];
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
@@ -1004,9 +1011,19 @@ int main(int argc, char * argv[])
     }
     last_gimbal_ypr = gimbal_ypr;
     last_muzzle_ypr = muzzle_ypr;
-    last_rate_ts_ns = camera.timestamp_ns();
-
     const Eigen::Vector3d self_vel = camera.chassis_vel_world();
+    if (last_rate_ts_ns != 0 && camera.timestamp_ns() > last_rate_ts_ns) {
+      const double dt = static_cast<double>(camera.timestamp_ns() - last_rate_ts_ns) * 1e-9;
+      if (dt > 1e-4 && dt < 0.2) {
+        const Eigen::Vector3d raw_acc = ((self_vel - last_self_vel) / dt).cwiseMax(-12.0).cwiseMin(12.0);
+        const double alpha_a = 1.0 - std::exp(-2.0 * M_PI * 5.0 * dt);
+        self_acc_filt += alpha_a * (raw_acc - self_acc_filt);
+      } else {
+        self_acc_filt.setZero();
+      }
+    }
+    last_self_vel = self_vel;
+    last_rate_ts_ns = camera.timestamp_ns();
 
     if (corrector) {
       // 实机同源：每帧把当前 muzzle 姿态与世界系速度推入历史缓冲；launch_count 跳变时由 AimCorrector
@@ -1184,6 +1201,7 @@ int main(int argc, char * argv[])
         // 这里换算到炮口系（吸收 pose_correction 25° 偏置），与 muzzle_origin 严格对齐。
         shared.muzzle_in_gimbal = R_muzzle2world.transpose() * muzzle_origin;
         shared.self_vel = self_vel;
+        shared.self_acc = self_acc_filt;
         shared.chassis_rpy = chassis_rpy;
         shared.chassis_wz = chassis_wz;
         shared.target = targets.empty() ? std::nullopt : std::optional<auto_aim::Target>(targets.front());

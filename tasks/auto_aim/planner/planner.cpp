@@ -653,6 +653,25 @@ bool Planner::check_ballistic_hit(
       const double sig_z_v0 = (9.81 * fly_time * fly_time / std::max(10.0, bullet_speed)) * 0.35;
       Sigma_loc(0, 0) += sig_y_gun * sig_y_gun + SIGMA_MIN * SIGMA_MIN;
       Sigma_loc(1, 1) += sig_z_gun * sig_z_gun + sig_z_v0 * sig_z_v0 + SIGMA_MIN * SIGMA_MIN;
+
+      // 移动底盘残余速度/加速度前瞻不确定度（静止时严格为零，不影响静止工况校准）：
+      // 覆盖 [t_now, t_now + fly_time + fire_latency_s_] 内的常加速度外推残差与快照滞后 δ，
+      // 经当前装甲板斜投影矩阵 A_loc 映射至板面 (y, z) 坐标。
+      const double base_v_xy = active_self_motion_.vel.head<2>().norm();
+      const double base_a_xy = active_self_motion_.acc.head<2>().norm();
+      if (base_v_xy > 0.05 || base_a_xy > 0.20) {
+        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        const double d_age = std::clamp(active_self_motion_.snapshot_age_s, 0.0, 0.15);
+        // 残余速度不确定度（含打滑/低频滤波滞后）与残余加速度不确定度（jerk/滤波滞后）
+        const double sig_vb = 0.06 * base_v_xy + 0.03;
+        const double sig_ab = 0.45 * base_a_xy + 0.60;
+        const double sig_pb =
+          std::hypot(T_b * sig_vb, (0.5 * T_b * T_b + d_age * T_b) * sig_ab);
+        const Eigen::Vector2d diag_proj = A_loc.leftCols<2>().rowwise().squaredNorm();
+        Sigma_loc(0, 0) += (sig_pb * sig_pb) * diag_proj(0);
+        Sigma_loc(1, 1) += (sig_pb * sig_pb) * diag_proj(1);
+      }
+
       const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(0, 0)));
       const double sig_z = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(1, 1)));
       const double p_plate =
@@ -875,15 +894,22 @@ Plan Planner::plan_impl(
   const Target & anchor = target_obs.has_value() ? *target_obs : target;
   const double base_offset = target_obs.has_value() ? (obs_to_now + active_delay_time_) : 0.0;
 
-  // 1. 迭代求解 3D 跑打飞行时间（最多 6 次，收敛阈值 1ms），融合我方速度 self_vel 与 roll 炮口偏移
+  auto base_disp = [&](double dt) -> Eigen::Vector3d {
+    return active_self_motion_.vel * dt + 0.5 * active_self_motion_.acc * dt * dt;
+  };
+  auto base_vel_at = [&](double dt) -> Eigen::Vector3d {
+    return active_self_motion_.vel + active_self_motion_.acc * dt;
+  };
+
+  // 1. 迭代求解 3D 跑打飞行时间（最多 6 次，收敛阈值 1ms），融合我方速度/加速度与 roll 炮口偏移
   // 坐标约定：目标总运动时间为 base_offset + fly_time，但我方发射点云台原点仅在发射前移动了 base_offset，
-  // 飞行期间的我方速度 self_vel * fly_time 由 Trajectory3D 负责，避免重复扣除！
+  // 飞行期间的我方速度由 Trajectory3D 负责，避免重复扣除！
   double fly_time = 0.0;
   for (int iter = 0; iter < 6; ++iter) {
     Target pred = anchor;
     const double dt_total = base_offset + fly_time;
     if (std::abs(dt_total) > 1e-9) pred.predict_mean_only(dt_total);
-    if (std::abs(base_offset) > 1e-9) pred.shift_position(-active_self_motion_.vel * base_offset);
+    if (std::abs(base_offset) > 1e-9) pred.shift_position(-base_disp(base_offset));
     Eigen::Vector3d xyz;
     double min_dist = 1e10;
     for (const auto & xyza : pred.armor_xyza_list()) {
@@ -898,7 +924,7 @@ Plan Planner::plan_impl(
     const Eigen::Vector3d rel_xyz =
       xyz - muzzle_offset_in_world(azim_est, pitch_est, active_self_motion_.roll);
     auto bullet_traj =
-      tools::Trajectory3D(bullet_speed, rel_xyz, active_self_motion_.vel, air_k_);
+      tools::Trajectory3D(bullet_speed, rel_xyz, base_vel_at(base_offset), air_k_);
     if (bullet_traj.unsolvable) {
       tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
       active_delay_time_ = 0.0;
@@ -914,7 +940,7 @@ Plan Planner::plan_impl(
   Target target_center = anchor;
   if (std::abs(center_offset) > 1e-9) target_center.predict_mean_only(center_offset);
   if (std::abs(base_offset) > 1e-9) {
-    target_center.shift_position(-active_self_motion_.vel * base_offset);
+    target_center.shift_position(-base_disp(base_offset));
   }
 
   // 2. Get trajectory（从不可变快照按累计偏移构造，彻底打通谐波/Singer 预测窗口）
@@ -1121,7 +1147,7 @@ Plan Planner::plan_impl(
     const double launch_hit = obs_to_now + fire_latency_s_;
     const double hit_dt = launch_hit + fly_time;
     if (hit_dt > 1e-9) hit_now.predict(hit_dt);
-    if (std::abs(launch_hit) > 1e-9) hit_now.shift_position(-active_self_motion_.vel * launch_hit);
+    if (std::abs(launch_hit) > 1e-9) hit_now.shift_position(-base_disp(launch_hit));
   } else {
     // 直接调用 plan(Target, ...) 单测入口：传入 target 位于发射参考时刻，推至出膛命中时刻
     const double launch_shift = fire_latency_s_ - active_delay_time_;
@@ -1132,7 +1158,7 @@ Plan Planner::plan_impl(
       hit_now.predict_mean_only(hit_dt);
     }
     if (std::abs(launch_shift) > 1e-9) {
-      hit_now.shift_position(-active_self_motion_.vel * launch_shift);
+      hit_now.shift_position(-base_disp(launch_shift));
     }
   }
 
@@ -1512,7 +1538,10 @@ Trajectory Planner::get_trajectory(
     const double total_k = launch_k + fly_time;
     Target tk = anchor;
     if (std::abs(total_k) > 1e-9) tk.predict_mean_only(total_k);
-    if (std::abs(launch_k) > 1e-9) tk.shift_position(-active_self_motion_.vel * launch_k);
+    if (std::abs(launch_k) > 1e-9) {
+      tk.shift_position(
+        -(active_self_motion_.vel * launch_k + 0.5 * active_self_motion_.acc * launch_k * launch_k));
+    }
     yp[k] = aim_with_hyst(tk, bullet_speed, roll_pid);
     pids[k] = roll_pid;
     if (k == HALF_HORIZON + 1) center_xyza = debug_xyza;

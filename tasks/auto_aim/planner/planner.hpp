@@ -98,6 +98,8 @@ struct SelfMotion
   Eigen::Vector3d muzzle_in_gimbal = Eigen::Vector3d::Zero();  // 炮口相对云台原点平移 (m)，零则回退 (0,0,muzzle_z_offset)
   double chassis_wz = 0.0;                                     // 底盘世界系偏航自旋角速度 (rad/s)
   double voltage_ratio = 1.0;                                  // 有效母线电压比 V_bus / V_nom（默认 1.0）
+  Eigen::Vector3d acc = Eigen::Vector3d::Zero();               // 我方云台/底盘世界系线加速度 (m/s^2)
+  double snapshot_age_s = 0.0;                                 // 底盘运动状态快照年龄 δ (s)
 };
 
 struct MotorTNConfig
