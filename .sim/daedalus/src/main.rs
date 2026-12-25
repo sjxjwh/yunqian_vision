@@ -114,21 +114,39 @@ fn main() {
         );
         PresentMode::AutoNoVsync
     });
+    let headless = std::env::var("DAEDALUS_HEADLESS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     let mut app = App::new();
-    app.add_plugins((
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    present_mode,
-                    fit_canvas_to_parent: true,
+    if headless {
+        app.add_plugins((
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: bevy::window::ExitCondition::DontExit,
                     ..default()
-                }),
-                ..default()
-            })
-            .set(render_plugin_for_platform()),
-        PhysicsPlugins::default(),
-    ));
-    app.insert_resource(WinitSettings::continuous());
+                })
+                .disable::<bevy::winit::WinitPlugin>()
+                .set(render_plugin_for_platform()),
+            bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO),
+            PhysicsPlugins::default(),
+        ));
+    } else {
+        app.add_plugins((
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        present_mode,
+                        fit_canvas_to_parent: true,
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(render_plugin_for_platform()),
+            PhysicsPlugins::default(),
+        ));
+        app.insert_resource(WinitSettings::continuous());
+    }
 
     if config.debug.egui {
         app.add_plugins(EguiPlugin::default());
@@ -137,6 +155,11 @@ fn main() {
         }
     }
 
+    let substep_count = std::env::var("DAEDALUS_SUBSTEPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(config.physics.substep_count);
     app.add_plugins(RoboMasterPlugins)
         .add_plugins(MetalFxPlugin)
         .add_plugins(crate::scene::ScenePlugin)
@@ -148,7 +171,7 @@ fn main() {
         .init_resource::<ControllerState>()
         .register_type::<ProjectileStatistics>()
         .insert_resource(Gravity(Vec3::NEG_Y * 9.81))
-        .insert_resource(SubstepCount(config.physics.substep_count))
+        .insert_resource(SubstepCount(substep_count))
         .insert_resource(fixed_time_from_config(&config))
         .insert_resource(SubscribeAutoAim(AtomicBool::new(false)))
         .insert_resource(ProjectileCooldown(Timer::from_seconds(
