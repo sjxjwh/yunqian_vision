@@ -20,6 +20,7 @@
 - 短期实施路线图：[`ROADMAP.md`](ROADMAP.md)
 - 串口协议与扩展草案：[`docs/gimbal_serial_protocol.md`](docs/gimbal_serial_protocol.md)
 - 弹道闭环（AimCorrector）状态与交接：[`docs/ballistic_closed_loop_status.md`](docs/ballistic_closed_loop_status.md)
+- 自瞄诊断与调参方法论（**后续所有自瞄调参必遵**）：[`docs/auto_aim_diagnostics.md`](docs/auto_aim_diagnostics.md)、[`docs/real_robot_calibration_sop.md`](docs/real_robot_calibration_sop.md)
 - 本地开发 / 实机调参 / 脚本速查：[`docs/local_dev_platform.md`](docs/local_dev_platform.md)、[`docs/real_robot_tuning_guide.md`](docs/real_robot_tuning_guide.md)、[`scripts/README.md`](scripts/README.md)
 
 ## 2. 只读参考仓库与规则 PDF（绝不修改）

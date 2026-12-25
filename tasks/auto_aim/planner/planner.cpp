@@ -1,6 +1,7 @@
 #include "planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -93,6 +94,69 @@ bool segment_hits_cylinder(
   return true;
 }
 }  // namespace
+std::pair<double, double> Planner::motor_torque_bounds(
+  const MotorTNConfig & c, double omega_m, double voltage_ratio)
+{
+  const double K = c.tau_peak / (c.omega_max - c.omega_corner);
+  const double omega_zero = voltage_ratio * c.omega_max;
+  // 双侧夹紧保证深度超速区连续饱和到最大制动转矩（与 SimGimbalModel 一致，避免空集）
+  const double tau_lo = std::clamp(-K * (omega_zero + omega_m), -c.tau_peak, c.tau_peak);
+  const double tau_hi = std::clamp(K * (omega_zero - omega_m), -c.tau_peak, c.tau_peak);
+  return {tau_lo, tau_hi};
+}
+
+double Planner::motor_friction_torque(const MotorTNConfig & c, double omega_m)
+{
+  return c.tau_c * std::tanh(omega_m / c.omega_eps) + c.viscous_B * omega_m;
+}
+
+bool Planner::yaw_tn_accel_bounds(
+  const MotorTNConfig & c, double alpha_max_cfg, double omega_m_lo, double omega_m_hi,
+  double voltage_ratio, double & u_min_out, double & u_max_out)
+{
+  if (!c.enabled) {
+    u_min_out = -alpha_max_cfg;
+    u_max_out = alpha_max_cfg;
+    return true;
+  }
+
+  if (
+    !std::isfinite(c.inertia) || c.inertia <= 0.0 || !std::isfinite(c.tau_peak) ||
+    c.tau_peak <= 0.0 || !std::isfinite(c.omega_corner) || c.omega_corner < 0.0 ||
+    !std::isfinite(c.omega_max) || c.omega_max <= c.omega_corner || !std::isfinite(c.omega_eps) ||
+    c.omega_eps <= 0.0 || !std::isfinite(c.eta) || c.eta <= 0.0 || c.eta > 1.0 ||
+    !std::isfinite(c.tau_c) || c.tau_c < 0.0 || !std::isfinite(c.viscous_B) || c.viscous_B < 0.0 ||
+    !std::isfinite(c.tau_reserve) || c.tau_reserve < 0.0 || !std::isfinite(c.omega_base_err) ||
+    c.omega_base_err < 0.0 || !std::isfinite(alpha_max_cfg) || alpha_max_cfg < 0.0 ||
+    !std::isfinite(omega_m_lo) || !std::isfinite(omega_m_hi) || omega_m_lo > omega_m_hi ||
+    !std::isfinite(voltage_ratio) || voltage_ratio <= 0.0) {
+    return false;
+  }
+
+  const auto t_lo = motor_torque_bounds(c, omega_m_lo, voltage_ratio);
+  const auto t_hi = motor_torque_bounds(c, omega_m_hi, voltage_ratio);
+  if (t_lo.first > t_lo.second || t_hi.first > t_hi.second) return false;
+
+  const double L = (t_lo.first - motor_friction_torque(c, omega_m_lo) + c.tau_reserve) / c.inertia;
+  const double U = (t_hi.second - motor_friction_torque(c, omega_m_hi) - c.tau_reserve) / c.inertia;
+  if (!std::isfinite(L) || !std::isfinite(U) || L > U) return false;
+
+  const double center = std::clamp(0.0, L, U);
+  const double L_s = center + c.eta * (L - center);
+  const double U_s = center + c.eta * (U - center);
+
+  double u_min = std::max(-alpha_max_cfg, L_s);
+  double u_max = std::min(alpha_max_cfg, U_s);
+  if (u_min > u_max) {
+    const double rec = std::clamp(0.0, L, U);
+    u_min = rec;
+    u_max = rec;
+  }
+  u_min_out = u_min;
+  u_max_out = u_max;
+  return true;
+}
+
 Planner::Planner(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -589,6 +653,69 @@ bool Planner::check_ballistic_hit(
       const double sig_z_v0 = (9.81 * fly_time * fly_time / std::max(10.0, bullet_speed)) * 0.35;
       Sigma_loc(0, 0) += sig_y_gun * sig_y_gun + SIGMA_MIN * SIGMA_MIN;
       Sigma_loc(1, 1) += sig_z_gun * sig_z_gun + sig_z_v0 * sig_z_v0 + SIGMA_MIN * SIGMA_MIN;
+
+      // 移动底盘前瞻位移不确定度：
+      // - 若上游 BaseMotionEstimator 已提供联合协方差 P_va，则严格传播 J*P_va*J^T + q_j*T^5/20*I；
+      // - 否则回退为经验膨胀（静止时严格为零）；
+      // 两种路径均保留完整 2x2 斜投影矩阵 A_loc * cov * A_loc^T 的非对角交叉项。
+      const double base_v_xy = active_self_motion_.vel.head<2>().norm();
+      const double base_a_xy = active_self_motion_.acc.head<2>().norm();
+      const Eigen::Matrix2d A_xy = A_loc.leftCols<2>();
+      if (active_self_motion_.has_cov_va) {
+        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        Eigen::Matrix3d cov_disp = Eigen::Matrix3d::Zero();
+        if (active_self_motion_.acc_tau_s > 1e-4) {
+          const double lam = 1.0 / active_self_motion_.acc_tau_s;
+          const double x = lam * T_b;
+          const double coeff_a =
+            (x < 1e-3) ? (0.5 * T_b * T_b * (1.0 - x / 3.0 + x * x / 12.0))
+                       : ((x + std::expm1(-x)) / (lam * lam));
+          Eigen::Matrix<double, 3, 6> J_ou = Eigen::Matrix<double, 3, 6>::Zero();
+          J_ou.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
+          J_ou.block<3, 3>(0, 3) = coeff_a * Eigen::Matrix3d::Identity();
+          cov_disp = J_ou * active_self_motion_.cov_va * J_ou.transpose();
+          const double q_b = std::max(0.0, active_self_motion_.jerk_psd);
+          double q_var = 0.0;
+          if (x < 0.1) {
+            double s = -2024.0 / 479001600.0;
+            s = 1002.0 / 39916800.0 + x * s;
+            s = -492.0 / 3628800.0 + x * s;
+            s = 238.0 / 362880.0 + x * s;
+            s = -1.0 / 360.0 + x * s;
+            s = 5.0 / 504.0 + x * s;
+            s = -1.0 / 36.0 + x * s;
+            s = 1.0 / 20.0 + x * s;
+            const double t2 = T_b * T_b;
+            q_var = q_b * t2 * t2 * T_b * s;
+          } else {
+            const double ex = std::exp(-x);
+            const double f =
+              x * x * x / 3.0 - x * x + x - 2.0 * x * ex - 0.5 * std::expm1(-2.0 * x);
+            q_var = q_b / std::pow(lam, 5) * std::max(0.0, f);
+          }
+          cov_disp += q_var * Eigen::Matrix3d::Identity();
+        } else {
+          Eigen::Matrix<double, 3, 6> J_b = Eigen::Matrix<double, 3, 6>::Zero();
+          J_b.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
+          J_b.block<3, 3>(0, 3) = (0.5 * T_b * T_b) * Eigen::Matrix3d::Identity();
+          cov_disp = J_b * active_self_motion_.cov_va * J_b.transpose();
+          const double t5 = T_b * T_b * T_b * T_b * T_b;
+          cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
+                      Eigen::Matrix3d::Identity();
+        }
+        // 使用完整 2x3 斜投影 A_loc * cov_disp * A_loc^T，兼容 RMUC 斜坡非零 roll/pitch 时的
+        // Z 方向位移方差与 XZ/YZ 交叉协方差。
+        Sigma_loc.noalias() += A_loc * cov_disp * A_loc.transpose();
+      } else if (base_v_xy > 0.05 || base_a_xy > 0.20) {
+        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        const double d_age = std::clamp(active_self_motion_.snapshot_age_s, 0.0, 0.15);
+        const double sig_vb = 0.06 * base_v_xy + 0.03;
+        const double sig_ab = 0.45 * base_a_xy + 0.60;
+        const double sig_pb =
+          std::hypot(T_b * sig_vb, (0.5 * T_b * T_b + d_age * T_b) * sig_ab);
+        Sigma_loc.noalias() += (sig_pb * sig_pb) * (A_xy * A_xy.transpose());
+      }
+
       const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(0, 0)));
       const double sig_z = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(1, 1)));
       const double p_plate =
@@ -683,12 +810,15 @@ bool Planner::check_ballistic_hit(
       out_diag->sigma_y_m = best_sig_y;
       out_diag->sigma_z_m = best_sig_z;
     }
+    const bool in_plate_geo =
+      has_near_hit && (near_cos_inc >= cos_max_inc) &&
+      (std::abs(near_y_norm) <= 1.0) && (std::abs(near_z_norm) <= 1.0);
     const double hyst_thresh = last_prob_fire_ ? std::max(0.35, eff_thresh - 0.09) : eff_thresh;
-    bool fire_ok = has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= hyst_thresh);
+    bool fire_ok = in_plate_geo && (p_hit >= hyst_thresh);
     if (fire_ok) {
       fire_hold_cnt_ = 2;
     } else if (
-      fire_hold_cnt_ > 0 && has_near_hit && (near_cos_inc >= cos_max_inc) &&
+      fire_hold_cnt_ > 0 && in_plate_geo &&
       (p_hit >= std::max(0.30, eff_thresh - 0.18))) {
       --fire_hold_cnt_;
       fire_ok = true;
@@ -696,6 +826,10 @@ bool Planner::check_ballistic_hit(
       fire_hold_cnt_ = 0;
     }
     last_prob_fire_ = fire_ok;
+    if (out_diag) {
+      out_diag->geo_ok = in_plate_geo;
+      out_diag->conf_ok = fire_ok;
+    }
     return fire_ok;
   }
 
@@ -811,15 +945,22 @@ Plan Planner::plan_impl(
   const Target & anchor = target_obs.has_value() ? *target_obs : target;
   const double base_offset = target_obs.has_value() ? (obs_to_now + active_delay_time_) : 0.0;
 
-  // 1. 迭代求解 3D 跑打飞行时间（最多 6 次，收敛阈值 1ms），融合我方速度 self_vel 与 roll 炮口偏移
+  auto base_disp = [&](double dt) -> Eigen::Vector3d {
+    return active_self_motion_.vel * dt + 0.5 * active_self_motion_.acc * dt * dt;
+  };
+  auto base_vel_at = [&](double dt) -> Eigen::Vector3d {
+    return active_self_motion_.vel + active_self_motion_.acc * dt;
+  };
+
+  // 1. 迭代求解 3D 跑打飞行时间（最多 6 次，收敛阈值 1ms），融合我方速度/加速度与 roll 炮口偏移
   // 坐标约定：目标总运动时间为 base_offset + fly_time，但我方发射点云台原点仅在发射前移动了 base_offset，
-  // 飞行期间的我方速度 self_vel * fly_time 由 Trajectory3D 负责，避免重复扣除！
+  // 飞行期间的我方速度由 Trajectory3D 负责，避免重复扣除！
   double fly_time = 0.0;
   for (int iter = 0; iter < 6; ++iter) {
     Target pred = anchor;
     const double dt_total = base_offset + fly_time;
     if (std::abs(dt_total) > 1e-9) pred.predict_mean_only(dt_total);
-    if (std::abs(base_offset) > 1e-9) pred.shift_position(-active_self_motion_.vel * base_offset);
+    if (std::abs(base_offset) > 1e-9) pred.shift_position(-base_disp(base_offset));
     Eigen::Vector3d xyz;
     double min_dist = 1e10;
     for (const auto & xyza : pred.armor_xyza_list()) {
@@ -834,7 +975,7 @@ Plan Planner::plan_impl(
     const Eigen::Vector3d rel_xyz =
       xyz - muzzle_offset_in_world(azim_est, pitch_est, active_self_motion_.roll);
     auto bullet_traj =
-      tools::Trajectory3D(bullet_speed, rel_xyz, active_self_motion_.vel, air_k_);
+      tools::Trajectory3D(bullet_speed, rel_xyz, base_vel_at(base_offset), air_k_);
     if (bullet_traj.unsolvable) {
       tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
       active_delay_time_ = 0.0;
@@ -850,7 +991,7 @@ Plan Planner::plan_impl(
   Target target_center = anchor;
   if (std::abs(center_offset) > 1e-9) target_center.predict_mean_only(center_offset);
   if (std::abs(base_offset) > 1e-9) {
-    target_center.shift_position(-active_self_motion_.vel * base_offset);
+    target_center.shift_position(-base_disp(base_offset));
   }
 
   // 2. Get trajectory（从不可变快照按累计偏移构造，彻底打通谐波/Singer 预测窗口）
@@ -893,8 +1034,100 @@ Plan Planner::plan_impl(
     warm_start_axis(yaw_solver_, can_warm, d_yaw0_norm, x0_norm);
     tiny_set_x0(yaw_solver_, x0_norm);
     yaw_solver_->work->Xref = xref_norm;
+    if (yaw_tn_cfg_.enabled) {
+      constexpr int M = HORIZON - 1;
+      const double omega_init =
+        (has_prev_gimbal_ && std::isfinite(gimbal_vel_filt_[0])) ? gimbal_vel_filt_[0] : traj(1, 0);
+      double omega_nom = omega_init;
+      std::array<double, M> omega_nom_prof{};
+      for (int k = 0; k < M; ++k) {
+        omega_nom_prof[k] = omega_nom;
+        const double w_lo = omega_nom - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_nom + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_k = -max_yaw_acc_;
+        double U_k = max_yaw_acc_;
+        if (!yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_k, U_k)) {
+          L_k = -max_yaw_acc_;
+          U_k = max_yaw_acc_;
+        }
+        yaw_solver_->work->u_min(0, k) = L_k / kAccScale;
+        yaw_solver_->work->u_max(0, k) = U_k / kAccScale;
+        const double a_seed =
+          can_warm ? (yaw_solver_->work->u(0, k) * kAccScale) : ((traj(1, k + 1) - omega_nom) / DT);
+        const double a_feas = std::clamp(a_seed, L_k, U_k);
+        omega_nom += DT * a_feas;
+      }
+      tiny_solve(yaw_solver_);
+
+      double omega_sol = omega_init;
+      std::array<double, M> omega_sol_prof{};
+      double max_viol = 0.0;
+      for (int k = 0; k < M; ++k) {
+        omega_sol_prof[k] = omega_sol;
+        const double w_lo = omega_sol - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_sol + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_chk = -max_yaw_acc_;
+        double U_chk = max_yaw_acc_;
+        if (!yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_chk,
+              U_chk)) {
+          L_chk = -max_yaw_acc_;
+          U_chk = max_yaw_acc_;
+        }
+        const double u_k = yaw_solver_->work->u(0, k) * kAccScale;
+        if (u_k < L_chk) max_viol = std::max(max_viol, L_chk - u_k);
+        if (u_k > U_chk) max_viol = std::max(max_viol, u_k - U_chk);
+        omega_sol += DT * u_k;
+      }
+      if (max_viol > 15.0) {
+        for (int k = 0; k < M; ++k) {
+          const double omega_blend = 0.3 * omega_nom_prof[k] + 0.7 * omega_sol_prof[k];
+          const double w_lo =
+            omega_blend - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+          const double w_hi =
+            omega_blend + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+          double L_k = -max_yaw_acc_;
+          double U_k = max_yaw_acc_;
+          if (!yaw_tn_accel_bounds(
+                yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_k,
+                U_k)) {
+            L_k = -max_yaw_acc_;
+            U_k = max_yaw_acc_;
+          }
+          yaw_solver_->work->u_min(0, k) = L_k / kAccScale;
+          yaw_solver_->work->u_max(0, k) = U_k / kAccScale;
+        }
+        tiny_solve(yaw_solver_);
+      }
+      // 最终求解后前向复核：对离散节点上仍轻微越界的加速度做物理包络裁剪修复
+      double omega_chk = omega_init;
+      for (int k = 0; k < M; ++k) {
+        const double w_lo = omega_chk - yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        const double w_hi = omega_chk + yaw_tn_cfg_.omega_base_err - active_self_motion_.chassis_wz;
+        double L_fin = -max_yaw_acc_;
+        double U_fin = max_yaw_acc_;
+        double a_k = yaw_solver_->work->u(0, k) * kAccScale;
+        if (!std::isfinite(a_k)) a_k = 0.0;
+        if (yaw_tn_accel_bounds(
+              yaw_tn_cfg_, max_yaw_acc_, w_lo, w_hi, active_self_motion_.voltage_ratio, L_fin,
+              U_fin)) {
+          const double a_safe = std::clamp(a_k, L_fin, U_fin);
+          yaw_solver_->work->u(0, k) = a_safe / kAccScale;
+          omega_chk += DT * a_safe;
+        } else {
+          // 物理/鲁棒不可行时不静默放开为全对称限幅，保持零加速保守回退
+          yaw_solver_->work->u(0, k) = 0.0;
+        }
+      }
+    } else {
+      const double u_lim = max_yaw_acc_ / kAccScale;
+      yaw_solver_->work->u_min.setConstant(-u_lim);
+      yaw_solver_->work->u_max.setConstant(u_lim);
+      tiny_solve(yaw_solver_);
+    }
   }
-  tiny_solve(yaw_solver_);
+  if (use_yaw_plant_) tiny_solve(yaw_solver_);
 
   // 4. Solve pitch
   double pitch_u_lo = -1e9, pitch_u_hi = 1e9;
@@ -965,7 +1198,7 @@ Plan Planner::plan_impl(
     const double launch_hit = obs_to_now + fire_latency_s_;
     const double hit_dt = launch_hit + fly_time;
     if (hit_dt > 1e-9) hit_now.predict(hit_dt);
-    if (std::abs(launch_hit) > 1e-9) hit_now.shift_position(-active_self_motion_.vel * launch_hit);
+    if (std::abs(launch_hit) > 1e-9) hit_now.shift_position(-base_disp(launch_hit));
   } else {
     // 直接调用 plan(Target, ...) 单测入口：传入 target 位于发射参考时刻，推至出膛命中时刻
     const double launch_shift = fire_latency_s_ - active_delay_time_;
@@ -976,7 +1209,7 @@ Plan Planner::plan_impl(
       hit_now.predict_mean_only(hit_dt);
     }
     if (std::abs(launch_shift) > 1e-9) {
-      hit_now.shift_position(-active_self_motion_.vel * launch_shift);
+      hit_now.shift_position(-base_disp(launch_shift));
     }
   }
 
@@ -1135,6 +1368,22 @@ void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
   auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
+  max_yaw_acc_ = max_yaw_acc;
+  yaw_tn_cfg_ = MotorTNConfig{};
+  if (yaml["yaw_motor_tn"] && yaml["yaw_motor_tn"].IsMap()) {
+    const auto tn = yaml["yaw_motor_tn"];
+    if (tn["enabled"]) yaw_tn_cfg_.enabled = tn["enabled"].as<bool>();
+    if (tn["inertia"]) yaw_tn_cfg_.inertia = tn["inertia"].as<double>();
+    if (tn["tau_peak"]) yaw_tn_cfg_.tau_peak = tn["tau_peak"].as<double>();
+    if (tn["omega_corner"]) yaw_tn_cfg_.omega_corner = tn["omega_corner"].as<double>();
+    if (tn["omega_max"]) yaw_tn_cfg_.omega_max = tn["omega_max"].as<double>();
+    if (tn["tau_c"]) yaw_tn_cfg_.tau_c = tn["tau_c"].as<double>();
+    if (tn["viscous_B"]) yaw_tn_cfg_.viscous_B = tn["viscous_B"].as<double>();
+    if (tn["omega_eps"]) yaw_tn_cfg_.omega_eps = tn["omega_eps"].as<double>();
+    if (tn["eta"]) yaw_tn_cfg_.eta = tn["eta"].as<double>();
+    if (tn["tau_reserve"]) yaw_tn_cfg_.tau_reserve = tn["tau_reserve"].as<double>();
+    if (tn["omega_base_err"]) yaw_tn_cfg_.omega_base_err = tn["omega_base_err"].as<double>();
+  }
   auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
   auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
 
@@ -1340,7 +1589,10 @@ Trajectory Planner::get_trajectory(
     const double total_k = launch_k + fly_time;
     Target tk = anchor;
     if (std::abs(total_k) > 1e-9) tk.predict_mean_only(total_k);
-    if (std::abs(launch_k) > 1e-9) tk.shift_position(-active_self_motion_.vel * launch_k);
+    if (std::abs(launch_k) > 1e-9) {
+      tk.shift_position(
+        -(active_self_motion_.vel * launch_k + 0.5 * active_self_motion_.acc * launch_k * launch_k));
+    }
     yp[k] = aim_with_hyst(tk, bullet_speed, roll_pid);
     pids[k] = roll_pid;
     if (k == HALF_HORIZON + 1) center_xyza = debug_xyza;

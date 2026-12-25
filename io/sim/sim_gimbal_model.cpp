@@ -40,6 +40,10 @@ SimGimbalAxisParams parse_axis(const YAML::Node & node, SimGimbalAxisParams def)
   if (node["peak_torque_nm"]) def.peak_torque_nm = node["peak_torque_nm"].as<double>();
   if (node["rated_speed_rpm"]) def.rated_speed_rpm = node["rated_speed_rpm"].as<double>();
   if (node["no_load_speed_rpm"]) def.no_load_speed_rpm = node["no_load_speed_rpm"].as<double>();
+  if (node["omega_corner_radps"]) {
+    def.omega_corner_radps = node["omega_corner_radps"].as<double>();
+  }
+  if (node["omega_max_radps"]) def.omega_max_radps = node["omega_max_radps"].as<double>();
   if (node["max_vel_ref_radps"]) def.max_vel_ref_radps = node["max_vel_ref_radps"].as<double>();
   if (node["max_acc_ref_radps2"]) def.max_acc_ref_radps2 = node["max_acc_ref_radps2"].as<double>();
   if (node["lqr_gain"]) {
@@ -186,7 +190,7 @@ void SimGimbalModel::reset(double yaw_rad, double pitch_rad, uint64_t timestamp_
 
 void SimGimbalModel::step_axis(
   AxisState & st, const SimGimbalAxisParams & p, double ref_pos, double ref_vel, double ref_acc,
-  double dt_ctrl, bool wrap_pos, double pos_min, double pos_max)
+  double dt_ctrl, bool wrap_pos, double pos_min, double pos_max, double base_omega)
 {
   const double J_real = std::max(1e-6, p.inertia_kgm2);
   const double J_ctrl = std::max(1e-6, p.ctrl_inertia_kgm2);
@@ -254,22 +258,34 @@ void SimGimbalModel::step_axis(
     st.ny1 = lqr_filtered;
   }
 
-  // 7. 轨迹速度库仑+粘性摩擦前馈（对齐 GimbalYawFrictionFfNm / GimbalPitchFrictionFfNm）
-  const double fric_ff = friction_torque(v_ref, p);
+  // 7. 轨迹速度库仑+粘性摩擦前馈（相对机械角速度）
+  const double fric_ff = friction_torque(v_ref - base_omega, p);
   const double tau_cmd = std::clamp(lqr_filtered + fric_ff, -p.torque_limit_nm, p.torque_limit_nm);
 
   // 8. 刚体 + 6 ms 内部力矩环滞后 + 电机包络子步积分（4 子步 -> 2 kHz 物理积分）
   constexpr int SUBSTEPS = 4;
   const double h = dt_ctrl / static_cast<double>(SUBSTEPS);
   for (int i = 0; i < SUBSTEPS; ++i) {
-    const double tau_target = apply_motor_envelope(tau_cmd, st.vel, p);
+    const double omega_m = st.vel - base_omega;
+    double tau_target = 0.0;
+    if (p.omega_max_radps > p.omega_corner_radps && p.omega_corner_radps >= 0.0) {
+      // 双侧夹紧保证深度超速区连续饱和到最大制动转矩，避免空集回退恢复同向满力矩
+      const double T = p.torque_limit_nm;
+      const double W = p.omega_max_radps;
+      const double K = T / (W - p.omega_corner_radps);
+      const double tau_lo = std::clamp(-K * (W + omega_m), -T, T);
+      const double tau_hi = std::clamp(K * (W - omega_m), -T, T);
+      tau_target = std::clamp(tau_cmd, tau_lo, tau_hi);
+    } else {
+      tau_target = apply_motor_envelope(tau_cmd, omega_m, p);
+    }
     if (p.torque_lag_tau_s > 0.0) {
       const double a_lag = h / (p.torque_lag_tau_s + h);
       st.actual_torque += a_lag * (tau_target - st.actual_torque);
     } else {
       st.actual_torque = tau_target;
     }
-    const double tau_fric_real = friction_torque(st.vel, p);
+    const double tau_fric_real = friction_torque(omega_m, p);
     const double acc = (st.actual_torque - tau_fric_real) / J_real;
     st.vel += acc * h;
     st.pos += st.vel * h;
@@ -287,7 +303,7 @@ void SimGimbalModel::step_axis(
 
 Eigen::Vector2d SimGimbalModel::step(
   double cmd_yaw, double cmd_yaw_vel, double cmd_yaw_acc, double cmd_pitch, double cmd_pitch_vel,
-  double cmd_pitch_acc, uint64_t timestamp_ns)
+  double cmd_pitch_acc, uint64_t timestamp_ns, double chassis_wz)
 {
   if (!cfg_.enabled) return {cmd_yaw, cmd_pitch};
 
@@ -321,10 +337,12 @@ Eigen::Vector2d SimGimbalModel::step(
   accum_s_ += dt_wall;
   int steps = 0;
   while (accum_s_ >= dt_ctrl && steps < 30) {
-    step_axis(yaw_st_, cfg_.yaw, ref_yaw, cmd_yaw_vel, cmd_yaw_acc, dt_ctrl, true, -M_PI, M_PI);
+    step_axis(
+      yaw_st_, cfg_.yaw, ref_yaw, cmd_yaw_vel, cmd_yaw_acc, dt_ctrl, true, -M_PI, M_PI,
+      chassis_wz);
     step_axis(
       pitch_st_, cfg_.pitch, ref_pitch_up, ref_pitch_vel_up, ref_pitch_acc_up, dt_ctrl, false,
-      cfg_.pitch_min_rad, cfg_.pitch_max_rad);
+      cfg_.pitch_min_rad, cfg_.pitch_max_rad, 0.0);
     accum_s_ -= dt_ctrl;
     steps++;
   }

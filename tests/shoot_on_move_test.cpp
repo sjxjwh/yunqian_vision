@@ -195,6 +195,90 @@ int main()
     failures++;
   }
 
+  // 6. 四象限 Yaw 电机 T-N 包络不变量测试
+  {
+    auto_aim::MotorTNConfig tn;
+    tn.enabled = true;
+    tn.inertia = 0.0146;
+    tn.tau_peak = 6.0;
+    tn.omega_corner = 12.0;
+    tn.omega_max = 22.0;
+    tn.tau_c = 0.08;
+    tn.viscous_B = 0.01;
+    tn.omega_eps = 0.2;
+    tn.eta = 0.85;
+    tn.tau_reserve = 0.30;
+    tn.omega_base_err = 0.5;
+    const double alpha_cfg = 400.0;
+
+    // 6.1 中心对称性: tau_min(-w) + tau_max(w) == 0, alpha_min(-w) + alpha_max(w) == 0
+    for (double w : {0.0, 5.0, 12.0, 18.0, 22.0}) {
+      const auto t_pos = auto_aim::Planner::motor_torque_bounds(tn, w, 1.0);
+      const auto t_neg = auto_aim::Planner::motor_torque_bounds(tn, -w, 1.0);
+      double amin_p = 0.0, amax_p = 0.0, amin_n = 0.0, amax_n = 0.0;
+      const bool ok_p = auto_aim::Planner::yaw_tn_accel_bounds(
+        tn, alpha_cfg, w - tn.omega_base_err, w + tn.omega_base_err, 1.0, amin_p, amax_p);
+      const bool ok_n = auto_aim::Planner::yaw_tn_accel_bounds(
+        tn, alpha_cfg, -w - tn.omega_base_err, -w + tn.omega_base_err, 1.0, amin_n, amax_n);
+      if (
+        !ok_p || !ok_n || std::abs(t_neg.first + t_pos.second) > 1e-9 ||
+        std::abs(t_neg.second + t_pos.first) > 1e-9 || std::abs(amin_n + amax_p) > 1e-9 ||
+        std::abs(amax_n + amin_p) > 1e-9) {
+        std::cerr << "[FAIL] Test 6.1 symmetry failed at w=" << w << "\n";
+        failures++;
+      }
+    }
+
+    // 6.2 相对转速平移不变性: (w_g + delta, w_b + delta)
+    const double w_g = -6.0;
+    const double w_b = 12.0;
+    const double delta = 7.5;
+    double a0_min = 0.0, a0_max = 0.0, a1_min = 0.0, a1_max = 0.0;
+    const double wm0 = w_g - w_b;
+    const double wm1 = (w_g + delta) - (w_b + delta);
+    const bool ok_t0 = auto_aim::Planner::yaw_tn_accel_bounds(
+      tn, alpha_cfg, wm0 - tn.omega_base_err, wm0 + tn.omega_base_err, 1.0, a0_min, a0_max);
+    const bool ok_t1 = auto_aim::Planner::yaw_tn_accel_bounds(
+      tn, alpha_cfg, wm1 - tn.omega_base_err, wm1 + tn.omega_base_err, 1.0, a1_min, a1_max);
+    if (
+      !ok_t0 || !ok_t1 || std::abs(a0_min - a1_min) > 1e-9 || std::abs(a0_max - a1_max) > 1e-9) {
+      std::cerr << "[FAIL] Test 6.2 shift invariance failed\n";
+      failures++;
+    }
+
+    // 6.3 enabled == false 严格退化为 [-max_yaw_acc, +max_yaw_acc]
+    auto_aim::MotorTNConfig tn_off = tn;
+    tn_off.enabled = false;
+    double off_min = 0.0, off_max = 0.0;
+    const double max_acc = 180.0;
+    const bool ok_off =
+      auto_aim::Planner::yaw_tn_accel_bounds(tn_off, max_acc, -18.5, -17.5, 1.0, off_min, off_max);
+    if (!ok_off || std::abs(off_min + max_acc) > 1e-9 || std::abs(off_max - max_acc) > 1e-9) {
+      std::cerr << "[FAIL] Test 6.3 disabled degradation failed\n";
+      failures++;
+    }
+
+    // 6.4 高速底盘自旋非对称约束: w_b=+12, w_g=-6 => w_m=-18 rad/s
+    // 负向电动严重降额，正向制动保留高能力
+    double hi_min = 0.0, hi_max = 0.0;
+    const bool ok_hi = auto_aim::Planner::yaw_tn_accel_bounds(
+      tn, 180.0, -18.0 - tn.omega_base_err, -18.0 + tn.omega_base_err, 1.0, hi_min, hi_max);
+    double hi_min_unclipped = 0.0, hi_max_unclipped = 0.0;
+    const bool ok_hi_u = auto_aim::Planner::yaw_tn_accel_bounds(
+      tn, alpha_cfg, -18.0 - tn.omega_base_err, -18.0 + tn.omega_base_err, 1.0, hi_min_unclipped,
+      hi_max_unclipped);
+    std::printf(
+      "[Test 6] 四象限 T-N 包络(w_b=+12, w_g=-6, w_m=-18): "
+      "alpha_cfg=180 -> [%.1f, %.1f], alpha_cfg=400 -> [%.1f, %.1f] rad/s^2\n",
+      hi_min, hi_max, hi_min_unclipped, hi_max_unclipped);
+    if (
+      !ok_hi || !ok_hi_u || !(std::abs(hi_min) < 120.0) || !(hi_max > 179.9) ||
+      !(hi_max_unclipped > std::abs(hi_min_unclipped) * 2.5)) {
+      std::cerr << "[FAIL] Test 6.4 asymmetric spinning constraint failed\n";
+      failures++;
+    }
+  }
+
   if (failures == 0) {
     std::printf("ALL SHOOT-ON-MOVE & FIRE WINDOW TESTS PASSED!\n");
     return 0;

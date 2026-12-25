@@ -17,4 +17,5 @@ add_library(tools OBJECT
     pid.cpp
     crc.cpp
     spin_bandit.cpp
+    base_motion_estimator.cpp
 )

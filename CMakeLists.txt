@@ -183,6 +183,8 @@ add_executable(spin_bandit_test tests/spin_bandit_test.cpp tools/spin_bandit.cpp
 add_executable(sync_recorder_test tests/sync_recorder_test.cpp)
 target_link_libraries(sync_recorder_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} tools)
 
+add_executable(base_motion_estimator_test tests/base_motion_estimator_test.cpp tools/base_motion_estimator.cpp)
+
 # 离线同步回放自瞄入口（不依赖相机 SDK 与串口，支持 --latency-ms 离线 A/B 调参与 WebViewer）。
 add_executable(replay_standard src/replay_standard.cpp)
 target_link_libraries(replay_standard ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)

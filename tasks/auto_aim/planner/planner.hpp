@@ -5,6 +5,7 @@
 #include <atomic>
 #include <list>
 #include <optional>
+#include <utility>
 
 #include "tasks/auto_aim/planner/fire_mlp.hpp"
 #include "tasks/auto_aim/target.hpp"
@@ -45,6 +46,8 @@ struct FireDiagnostics
   float fire_rate_hz = 0.0f;    // 建议射频 (Hz)，0 表示停火
   double sigma_y_m = 0.0;       // 投影至装甲板横向的总等效标准差 (m)
   double sigma_z_m = 0.0;       // 投影至装甲板纵向的总等效标准差 (m)
+  bool geo_ok = false;          // 三轴诊断：纯几何可达（不看协方差/概率门控）
+  bool conf_ok = false;         // 三轴诊断：条件概率门控通过
 };
 
 // 2027 规则动态火控阈值偏置枚举（见 AGENTS.md §8.5）：
@@ -95,11 +98,41 @@ struct SelfMotion
   double roll = 0.0;                                           // 我方云台/底盘滚转角 (rad，绕前向轴，右倾为正)
   double pitch = 0.0;                                          // 我方底盘俯仰角 (rad，可选)
   Eigen::Vector3d muzzle_in_gimbal = Eigen::Vector3d::Zero();  // 炮口相对云台原点平移 (m)，零则回退 (0,0,muzzle_z_offset)
+  double chassis_wz = 0.0;                                     // 底盘世界系偏航自旋角速度 (rad/s)
+  double voltage_ratio = 1.0;                                  // 有效母线电压比 V_bus / V_nom（默认 1.0）
+  Eigen::Vector3d acc = Eigen::Vector3d::Zero();               // 我方云台/底盘世界系线加速度 (m/s^2)
+  double snapshot_age_s = 0.0;                                 // 底盘运动状态快照年龄 δ (s)
+  bool has_cov_va = false;                                     // 是否携带来自 BaseMotionEstimator 的联合协方差 P_va
+  Eigen::Matrix<double, 6, 6> cov_va = Eigen::Matrix<double, 6, 6>::Zero();  // 误差顺序 [dv_W, da_W]
+  double jerk_psd = 120.0;                                     // 连续白噪声 jerk 功率谱密度 (m^2/s^5)
+  double acc_tau_s = 0.0;                                      // Singer/OU 加速度相关时间 τ_a (s)，<=0 为纯 Jerk
+};
+
+struct MotorTNConfig
+{
+  bool enabled = false;
+  double inertia = 0.0146;       // kg*m^2
+  double tau_peak = 6.0;         // N*m
+  double omega_corner = 12.0;    // rad/s
+  double omega_max = 22.0;       // rad/s
+  double tau_c = 0.08;           // N*m
+  double viscous_B = 0.01;       // N*m*s/rad
+  double omega_eps = 0.2;        // rad/s
+  double eta = 0.85;             // (0, 1]
+  double tau_reserve = 0.30;     // N*m
+  double omega_base_err = 0.5;   // rad/s（底盘测速不确定度）
 };
 
 class Planner
 {
 public:
+  static std::pair<double, double> motor_torque_bounds(
+    const MotorTNConfig & c, double omega_m, double voltage_ratio = 1.0);
+  static double motor_friction_torque(const MotorTNConfig & c, double omega_m);
+  static bool yaw_tn_accel_bounds(
+    const MotorTNConfig & c, double alpha_max_cfg, double omega_m_lo, double omega_m_hi,
+    double voltage_ratio, double & u_min_out, double & u_max_out);
+
   Eigen::Vector4d debug_xyza;
   Planner(const std::string & config_path);
 
@@ -223,6 +256,8 @@ private:
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
   double active_delay_time_ = 0.0;
   SelfMotion active_self_motion_{};
+  double max_yaw_acc_ = 180.0;
+  MotorTNConfig yaw_tn_cfg_{};
   bool use_yaw_plant_ = false;
   bool use_pitch_plant_ = false;
   bool has_prev_gimbal_ = false;

@@ -24,6 +24,8 @@ struct SimGimbalAxisParams
   double peak_torque_nm = 12.5;       // 电机峰值扭矩 (N*m)
   double rated_speed_rpm = 120.0;     // 电机额定转速 (rpm)
   double no_load_speed_rpm = 200.0;   // 电机空载转速 (rpm，决定反电动势线性限幅)
+  double omega_corner_radps = 0.0;    // <=0 或 >=omega_max 时退化为恒定 ±torque_limit_nm
+  double omega_max_radps = 0.0;
 
   // 参考速度/加速度限幅（对齐 yaw_reference_config / pitch_reference_config）
   double max_vel_ref_radps = 16.5;
@@ -76,7 +78,7 @@ public:
   // 入参 cmd_yaw/cmd_pitch 为视觉系弧度（pitch 抬头为负），cmd_*_vel/acc 同符号约定。
   Eigen::Vector2d step(
     double cmd_yaw, double cmd_yaw_vel, double cmd_yaw_acc, double cmd_pitch,
-    double cmd_pitch_vel, double cmd_pitch_acc, uint64_t timestamp_ns);
+    double cmd_pitch_vel, double cmd_pitch_acc, uint64_t timestamp_ns, double chassis_wz = 0.0);
 
 private:
   struct AxisState
@@ -96,7 +98,7 @@ private:
 
   void step_axis(
     AxisState & st, const SimGimbalAxisParams & p, double ref_pos, double ref_vel, double ref_acc,
-    double dt_ctrl, bool wrap_pos, double pos_min, double pos_max);
+    double dt_ctrl, bool wrap_pos, double pos_min, double pos_max, double base_omega = 0.0);
 
   SimGimbalModelConfig cfg_{};
   AxisState yaw_st_{};
