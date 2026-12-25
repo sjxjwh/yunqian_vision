@@ -1,7 +1,8 @@
 # 实车自瞄参数标定标准流程（SOP）
 
-> 适用分支：`ballistic-closed-loop` 及后续合并分支（NUC / Orin NX 通用）。  
-> **核心原则**：严格按**物理因果依赖链**从上游到下游逐级标定与冻结；**严禁用下游参数（如 `acc_tau_s`、`fire_prob_thresh`）掩盖上游未标定的外参、延迟或里程计误差**。
+> 适用分支：`master`（已含 `SP_WITH_OPENVINO` 解耦、UVL `R` 参数化、IAE 水平衰减、Singer/OU 精确离散与各向异性 `Q_disp`；NUC / Orin NX 通用）。  
+> **核心原则**：严格按**物理因果依赖链**从上游到下游逐级标定与冻结；**严禁用下游参数（如 `acc_tau_s`、`disp_q_normal_ratio`、`fire_prob_thresh`）掩盖上游未标定的外参、延迟或里程计误差**。  
+> **当前比赛基线备注**：联盟赛暂定继续使用**老装甲板**，因此 `standard3.yaml` / `standard4.yaml` 保持默认 `small_armor_width: 0.135` / `big_armor_width: 0.230` / `lightbar_length: 0.056`（上车仅用卡尺复核实际灯条中心距；切新装甲板时再单独实测）；`configs/sim.yaml` 专属参数（如 `0.13035 / 0.05557`、`disp_q_normal_ratio: 0.15`、`air_k: 0.0098`）**不得直接覆盖实车 YAML**。
 
 ---
 
@@ -9,19 +10,34 @@
 
 | 阶段 | 标定对象 | 核心产物/参数 | 通过判据（硬门控） |
 |---|---|---|---|
-| **Stage 0** | 安全基线与同步录包 | `SyncRecorder` 数据集（图像 + 500/1000 Hz IMU + 底盘里程计） | 零丢帧、时钟单调、云台限位安全 |
-| **Stage 1** | 内参 + 手眼外参 + 炮口偏置 | `camera_matrix`、`R_camera2gimbal`、`t_camera2gimbal`、`muzzle_in_gimbal` | 重投影误差 `< 0.5 px`，多距离（2/3.5/5.5 m）静态瞄准零系统偏置 |
+| **Stage 0** | 平台构建、安全基线与同步录包 | Orin NX `-DWITH_OPENVINO=OFF` + `SyncRecorder` 数据集 | 零 `libopenvino` 依赖、零丢帧、时钟单调、云台限位安全 |
+| **Stage 1** | 内参 + 手眼外参 + 装甲灯条 3D 几何 | `camera_matrix`、`R/t_camera2gimbal`、`muzzle_in_gimbal`、`small/big_armor_width`、`lightbar_length` | 重投影误差 `< 0.5 px`，多距离（2/3.5/5.5 m）深度相对偏差 `≤ 1%` |
 | **Stage 2** | 传感器与链路延迟 | `camera_latency_ms`、`base_age_ms`、`fire_latency_s` | 甩枪时重投影与 IMU 同步无相位滞后；`S2` 横向残差均值 `< 5 mm` |
-| **Stage 3** | 底盘里程计 + 6 轴 IMU + `BaseMotionEstimator` | `jerk_psd`、`acc_tau_s`、`slip_detected` 阈值、姿态倾角误差 `σ_tilt` | 留出轨迹 2D `NEES/2 ∈ [0.8, 1.2]`、`95%` 覆盖率 `∈ [90%, 98%]` |
+| **Stage 2.5** | EKF 观测噪声 `R` 与 IAE 衰减 | `ekf_measurement_noise`（先 `A` 后 `B_fix`）、`variance_scale: 1.0`、`iae_tau_down_xy/w` | 平均归一化 `NIS ∈ [0.8, 1.2]`，白化创新 `std ∈ [0.85, 1.15]`，`LLT` 异常 0 次 |
+| **Stage 3** | 底盘里程计 + 6 轴 IMU + Singer/OU + 各向异性 `Q_disp` | `acc_tau_s`、`jerk_psd`、`disp_q_normal_ratio`（按舵轮/全向轮/轮腿分级） | 留出轨迹 2D `NEES/2 ∈ [0.8, 1.2]`、`95%` 覆盖率 `∈ [90%, 98%]` |
 | **Stage 4** | 云台伺服动力学与四象限 T-N 包络 | `wn`、`zeta`、`tau_d`、`MotorTNConfig` (`J, tau_peak, omega_corner`) | `gimbal-sysid` 6 项质量门控全过，阶跃无超调震荡 |
-| **Stage 5** | 弹道初速、空气阻力与 `AimCorrector` | `bullet_speed`、`air_k`、`yaw_offset / pitch_offset` | 静态 2/3.5/5.5 m + 横移跑打落点偏差 `< 0.2°` |
+| **Stage 5** | 弹道初速、空气阻力与 `AimCorrector` | `bullet_speed`、`air_k`（实车 17mm 候选 `0.02043`）、`yaw/pitch_offset` | 静态 2/3.5/5.5 m + 横移跑打落点偏差 `< 0.2°` |
 | **Stage 6** | 预测器与概率门控最终验收 | `spin_alpha_lookahead_gain`、`trans_tau_a`、`fire_prob_thresh(_far)` | `D_edge = 0%`，`mean(p_phys)` 与实测 `R_success` 偏差 `< 5%`，`NEES2/2 ≈ 1.0` |
+
+### 参数语义与单位硬核对表（迁移前必查）
+
+| 参数 | 语义与单位 | 严禁混淆 |
+|---|---|---|
+| `variance_scale` | **乘方差**（非标准差），新配置统一 `1.0` | 不可与旧 `0.5*` 折半语义混用 |
+| `disp_q_normal_ratio` | **法向/切向方差比**（`0.15` 对应标准差比 `38.7%`） | 不是标准差比；轮腿严禁直接照搬 `0.15` |
+| `jerk_psd` | 连续白噪声 **PSD**（`m²/s⁵`），满足 $\sigma_{a,\infty}^2 = q_j \tau / 2$ | 不是离散单步方差 |
+| `acc_tau_s` | Singer/OU 连续相关时间（`s`），`<=0` 退化无阻尼白 jerk | 单独改 `τ` 而不重算 `q_j` 会改变稳态加速度方差 |
+| `iae_tau_down_xy/w` | IAE 指数下降时间常数（`s`），约 $3\tau$ 恢复 95% | 不是 ms |
+| `small/big_armor_width`、`lightbar_length` | **被观测关键点物理中心距**（`m`） | 不是塑料外壳外廓尺寸 |
 
 ---
 
-## Stage 0：安全红线与同步录包准备
+## Stage 0：平台构建、安全红线与同步录包准备
 
-1. **安全启动**：实车调试默认使用 `./scripts/run_standard.sh --no-fire --web --sync-record=auto`，严禁在未确认云台限位与坐标系符号前开启实弹或电机闭环。
+1. **Orin NX 构建切换**：
+   - Orin NX 建议使用 `cmake -DWITH_OPENVINO=OFF` 构建纯 CUDA + TensorRT 版本（`.engine` 须在目标平台生成），NUC 保持 OpenVINO 默认基线；
+   - 切换后端时**不要同时改动几何与 EKF 参数**，先用同一批图像核对关键点输出差异（中位数 `< 0.5 px`、P95 `< 1.5 px`、无 NaN）。
+2. **安全启动**：实车调试默认使用 `./scripts/run_standard.sh --no-fire --web --sync-record=auto`，严禁在未确认云台限位与坐标系符号前开启实弹或电机闭环。
 2. **相机帧率与曝光初始工作点**（基于三阶因果卡尔曼 DARE + 光学运动模糊 + Orin NX `T_inf ≈ 3.5 ms` 与 USB 3.0 带宽联合推导）：
    - **优化优先级**：① 压短曝光控制运动拖影（$\le 4.5\ \mathrm{px}$）→ ② 消灭排队延迟与时间戳偏移 → ③ 拉高满幅帧率至甜点区；
    - **满幅 `1440×1080`（Bayer8）**：推荐 **`180 ~ 205 FPS`**（默认 **`200 FPS`**，相对 USB 3.0 极限 `225 FPS` 留 10~20% 余量）；
@@ -43,7 +59,9 @@
 1. **相机内参**：棋盘格/标定板覆盖画面四角与中心，要求重投影均方根误差 `< 0.35 px`。
 2. **手眼外参 `R_camera2gimbal` & `t_camera2gimbal`**：
    - 从 CAD 获取 `t_camera2gimbal` 与 `muzzle_in_gimbal` 初值（注意炮口前伸杆臂长度，高速甩枪时 $\boldsymbol{\omega}_G \times \mathbf{r}_{\text{muzzle}}$ 不可忽略）。
-   - 用 `bag_static` 在 `2.0 m / 3.5 m / 5.5 m` 核查 PnP 测距偏差与水平/俯仰零点：若远近距离出现与距离成反比的固定偏置，优先修正 `t_camera2gimbal` / `muzzle_in_gimbal`，不要用角度 `offset` 硬凑。
+   - 用 `bag_static` 在 `2.0 m / 3.5 m / 5.5 m` 核查 PnP 测距偏差与水平/俯仰零点：若远近距离出现与距离成反比的固定偏置，优先修正 `t_camera2gimbal` / `muzzle_in_gimbal`，不要用角度 `offset` 硬凑；
+3. **装甲板灯条 3D 中心距复核（`small/big_armor_width`、`lightbar_length`）**：
+   - 联盟赛沿用老装甲板，先保持默认 `0.135 / 0.230 / 0.056 m`，上车用卡尺量**灯条中心距**（非塑料外壳外廓）复核；若出现线性比例深度偏置 $\hat Z / Z - 1 \approx W_{\text{model}} / W_{\text{true}} - 1$，再写入对应实车 YAML；后续切换新装甲板时须重新实测关键点物理间距。
 
 ---
 
@@ -59,20 +77,44 @@
 
 ---
 
-## Stage 3：底盘里程计、6 轴 IMU 与 `BaseMotionEstimator` 校准
+## Stage 2.5：EKF 观测噪声 `R` 与 IAE 时间常数迁移
 
-> **严禁反向调参**：`jerk_psd` 与 `acc_tau_s` 必须通过**留出轨迹的前瞻位移残差**独立标定，绝不能为了提高远距放行率而把 `acc_tau_s` 人为压小。
+> 必须在 **Stage 1（含灯条中心距卡尺复核）** 与 **Stage 2（延迟）** 通过后执行；**观测噪声 Profile 与 IAE 时间常数严禁同时修改**。
+
+1. **UVL 观测噪声 `ekf_measurement_noise`**（保持 `variance_scale: 1.0`）：
+   - 起步先启用保守 **Profile `A`**（`variance_scale: 1.0`），使用 `ekf_consistency_audit` 离线回放检查：平均归一化 `NIS ∈ [0.8, 1.2]`、白化创新 `std ∈ [0.85, 1.15]`、`|mean| < 0.2`、`LLT/LDLT` 异常 `0` 次（同时统计门控前与门控后创新）。
+   - Profile `A` 通过后，再用同一批录包 A/B 对比候选 **`B_fix`（`variance_scale: 1.0`）**；若实车模糊/抖动导致门控误拒或发散，立即回退 Profile `A` 或原实车基线。
+2. **IAE 水平下降时间常数 `iae_tau_down_xy` / `iae_tau_down_w`**（固定 Profile 后逐档验证）：
+   - 阶梯推进：**`0.16 / 0.32 s`**（保守过渡）→ **`0.12 / 0.24 s`**（中间档）→ **`0.08 / 0.16 s`**（仿真候选档）；
+   - 验收判据：机动结束后创新尺度稳定恢复，静止段无持续抖动、无周期性 NIS 反弹、不增加发散/误关联；失败则回退上一档。
+
+---
+
+## Stage 3：底盘里程计、6 轴 IMU、Singer/OU 与各向异性 `Q_disp` 校准
+
+> **严禁反向调参**：`jerk_psd`、`acc_tau_s` 与 `disp_q_normal_ratio` 必须通过**留出轨迹的前瞻位移残差**独立标定，绝不能为了提高远距放行率而压小。  
+> **联合约束**：按 $(\tau, \sigma_{a,\infty})$ 思考并用 $q_j = 2 \sigma_{a,\infty}^2 / \tau$ 换算 `jerk_psd`，避免单独改 `acc_tau_s` 时意外改变稳态加速度方差。
 
 1. **符号与尺度核验（`bag_strafe` + `bag_slope`）**：
-   - 确认车体系 2D 轮速 `(vx_B, vy_B)` 与世界系速度方向一致；
+   - 确认车体系 2D 轮速 `(vx_B, vy_B)` 与世界系速度方向一致，且底盘 `q_WB`（非云台姿态）正确透传至 `BaseMotionEstimator`；
    - 静止水平放置时核查 6 轴 IMU 比力读数是否为 `(0, 0, +9.80665)`（与 `update_acceleration_body` 约定一致）；
    - 验证急启/碰撞时下位机 `slip_detected` 标志能及时置位（触发观测方差放大 `slip_vel_var_scale`）。
-2. **留出轨迹 NEES / 95% 覆盖率标定**：
+2. **三类底盘差异化候选初值**（首次旁路回放先设 `disp_q_normal_ratio: 1.0`）：
+
+| 底盘类型 | `acc_tau_s` (s) | `jerk_psd` (m²/s⁵) | 候选 `disp_q_normal_ratio` | 搜索区间（`τ` / `q_j` / `α`） | 关键核查点 |
+|---|---:|---:|---:|---|---|
+| **舵轮** | `0.180` | `50` | `0.25` | `0.12~0.30` / `25~100` / `0.15~0.50` | 转向过渡轮速残差、坡道法向误差 |
+| **全向轮** | `0.120` | `75` | `0.35` | `0.08~0.22` / `40~160` / `0.20~0.65` | 滚子高频振动勿当机动 jerk、横纵打滑差异 |
+| **轮腿** | `0.100` | `125` | `0.80`（首轮 **`1.0`**） | `0.06~0.25` / `50~250` / `0.50~1.00` | 主动俯仰/悬挂伸缩导致 $n_W \neq n_{\text{ground}}$，**严禁直接照搬 `0.15`** |
+
+3. **各向异性 `disp_q_normal_ratio` 逐档迁移**：
+   - 固定通过验证的 `acc_tau_s`/`jerk_psd` 后，按 **`1.00 → 0.70 → 0.50 → 0.30 → 0.20 → 0.15`** 渐进测试（并非所有底盘都要走到 `0.15`）；
+   - 验收：法向归一化残差与切向量级一致、斜坡及坡顶过渡无异常低置信或发散；若姿态失效或坡道异常，立即回退 `1.0`。
+4. **留出轨迹 NEES / 95% 覆盖率标定**：
    - 以高精度外置参考或高帧率平滑轨迹为真值，分别在 `T_b = 0.16 s`（中距）和 `T_b = 0.25 s`（远距）计算：
      - 2D 归一化位移 NEES：$\mathrm{NEES}_{2D}/2 = \frac{1}{2} e_{\Delta p}^\top P_{\Delta p}^{-1} e_{\Delta p}$（理想值 **`1.0`**）；
      - 95% 置信椭圆覆盖率：$P(e^\top P^{-1} e \le 5.991)$（理想值 **`95%`**）。
-   - 先锁定 `jerk_psd`（纯轮速典型 `50~100`，融合 6 轴 IMU 后可下调），再按真实机动加速度自相关时间标定 `acc_tau_s`（实测 RMUC 变向典型 `0.10~0.20 s`）。
-3. **斜坡复核（`bag_slope`）**：
+5. **斜坡复核（`bag_slope`）**：
    - 核查上/下坡及坡顶过渡时 `v_{B,z} ≈ 0` 软约束与姿态泄漏项 $v_{xy}^2 \sigma_{\text{tilt}}^2$ 不引起 `sigma_z` 异常膨胀或竖直位移漂移。
 
 ---
@@ -105,3 +147,6 @@
      - 概率校准：`|mean(p_phys) - R_success| <= 5%`；
      - 2D 残差一致性：`NEES2/2 ∈ [0.8, 1.2]`、`cov95 ∈ [90%, 98%]`；
    - **最后一步**才按比赛战术（爆发 DPS vs 远距省弹）微调 `fire_prob_thresh`（基准 `0.55`）与 `fire_prob_thresh_far`（基准 `0.58`）。
+3. **冻结观测项（实车回放后再决定是否立项）**：
+   - **`body_blocked` / 换板重尾**：不通过全局放大 `sig_y` 掩盖；回放时区分“全样本 / 非重尾主分布 / 换板事件 / 遮挡真值一致率”独立统计；
+   - **`recon_y - pred_y ~ target_w` 小正斜率**（仿真 `+10~+17 mm/(rad/s)`，已排除自身自旋一阶耦合）：暂不加入经验相位补偿，待实车同步回放复现后再定位。
