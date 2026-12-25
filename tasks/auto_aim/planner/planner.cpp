@@ -810,12 +810,15 @@ bool Planner::check_ballistic_hit(
       out_diag->sigma_y_m = best_sig_y;
       out_diag->sigma_z_m = best_sig_z;
     }
+    const bool in_plate_geo =
+      has_near_hit && (near_cos_inc >= cos_max_inc) &&
+      (std::abs(near_y_norm) <= 1.0) && (std::abs(near_z_norm) <= 1.0);
     const double hyst_thresh = last_prob_fire_ ? std::max(0.35, eff_thresh - 0.09) : eff_thresh;
-    bool fire_ok = has_near_hit && (near_cos_inc >= cos_max_inc) && (p_hit >= hyst_thresh);
+    bool fire_ok = in_plate_geo && (p_hit >= hyst_thresh);
     if (fire_ok) {
       fire_hold_cnt_ = 2;
     } else if (
-      fire_hold_cnt_ > 0 && has_near_hit && (near_cos_inc >= cos_max_inc) &&
+      fire_hold_cnt_ > 0 && in_plate_geo &&
       (p_hit >= std::max(0.30, eff_thresh - 0.18))) {
       --fire_hold_cnt_;
       fire_ok = true;
@@ -824,9 +827,7 @@ bool Planner::check_ballistic_hit(
     }
     last_prob_fire_ = fire_ok;
     if (out_diag) {
-      out_diag->geo_ok =
-        has_near_hit && (near_cos_inc >= cos_max_inc) &&
-        (std::abs(near_y_norm) <= 1.0) && (std::abs(near_z_norm) <= 1.0);
+      out_diag->geo_ok = in_plate_geo;
       out_diag->conf_ok = fire_ok;
     }
     return fire_ok;

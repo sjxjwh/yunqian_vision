@@ -492,7 +492,7 @@ int main(int argc, char * argv[])
     if (const char * v = std::getenv(name); v && *v) return std::atof(v);
     return def_val;
   };
-  base_cfg.acc_tau_s = std::max(0.0, read_env_double("SIM_BASE_ACC_TAU_S", 0.05));
+  base_cfg.acc_tau_s = std::max(0.0, read_env_double("SIM_BASE_ACC_TAU_S", 0.12));
   tools::BaseMotionEstimator base_motion_est(base_cfg);
   // 可选仿真合成独立 MEMS 6 轴 IMU 加速度流（SIM_SYNTH_IMU=1）：
   // 200 ug/sqrt(Hz) @ 100 Hz ENBW -> sigma_a ≈ 0.02 m/s^2 + 低频 Gauss-Markov 零偏（初始 15 mg）
@@ -593,7 +593,7 @@ int main(int argc, char * argv[])
       uint64_t last_live_seq = 0;
       auto next_tick = std::chrono::steady_clock::now();
       auto last_plan_report = next_tick;
-      uint64_t diag_ticks = 0, diag_valid = 0, diag_geo = 0, diag_conf = 0;
+      uint64_t diag_ticks = 0, diag_valid = 0, diag_geo = 0, diag_conf = 0, diag_edge = 0;
       auto last_plan_tick = std::chrono::steady_clock::time_point{};
 
       struct MuzzlePoseSample
@@ -722,14 +722,6 @@ int main(int argc, char * argv[])
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
           self_motion.chassis_wz = chassis_wz;
           auto plan = planner->plan(opt_target, bullet_speed, fire_yp, frame_age_s, self_motion);
-          ++diag_ticks;
-          if (plan.control) {
-            ++diag_valid;
-            if (plan.diag.geo_ok) {
-              ++diag_geo;
-              if (plan.diag.conf_ok) ++diag_conf;
-            }
-          }
 
           io::Command command{plan.control, plan.fire, plan.yaw, plan.pitch};
           double distance = 0.0;
@@ -867,6 +859,18 @@ int main(int argc, char * argv[])
           // 未开自瞄且未手动开火时不发弹；手动开火或自瞄开火时均沿真实炮口 muzzle_ypr 发射并计入命中率。
           const bool active_control = command.control && sim_following;
           const bool active_fire = (sim_following && command.shoot) || sim_rt.manual_shoot;
+          if (sim_following) {
+            ++diag_ticks;
+            if (active_control) {
+              ++diag_valid;
+              if (plan.diag.geo_ok) {
+                ++diag_geo;
+                if (active_fire) ++diag_conf;
+              } else if (active_fire) {
+                ++diag_edge;
+              }
+            }
+          }
           const double recon_ref_yaw = plan.ref_yaw;
           const double recon_ref_pitch = plan.ref_pitch;
           uint64_t recon_fired_sid = 0;
@@ -1001,12 +1005,13 @@ int main(int argc, char * argv[])
             const double p_v = (diag_ticks > 0) ? (100.0 * diag_valid / diag_ticks) : 0.0;
             const double d_geo = (diag_valid > 0) ? (100.0 * diag_geo / diag_valid) : 0.0;
             const double d_conf = (diag_geo > 0) ? (100.0 * diag_conf / diag_geo) : 0.0;
+            const double d_edge = (diag_valid > 0) ? (100.0 * diag_edge / diag_valid) : 0.0;
             tools::logger()->info(
               "[Sim] 视觉 {} FPS / 规划 {} Hz，检出装甲 {}，跟踪目标 {}，control={} "
               "cmd_yaw={:.1f}° cmd_pitch={:.1f}° muzzle_yaw={:.1f}° muzzle_pitch={:.1f}° "
               "dist={:.3f}m bearing={:.1f}° w={:.2f} r={:.3f} id={} "
               "recon_hit={:.1f}%({}/{}) sim_hit={:.1f}%({}/{}) "
-              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
+              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}% D_edge={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
               vf, pf, armor_count, opt_target.has_value() ? 1 : 0, command.control,
               command.yaw * 180 / M_PI, command.pitch * 180 / M_PI, muzzle_ypr[0] * 180 / M_PI,
               muzzle_ypr[1] * 180 / M_PI, distance, target_bearing,
@@ -1014,7 +1019,7 @@ int main(int argc, char * argv[])
               opt_target.has_value() ? opt_target->ekf_x()[8] : 0.0,
               opt_target.has_value() ? opt_target->last_id : -1, msnap.hit_rate * 100.0, msnap.hits,
               msnap.resolved, view.sim_hit_rate * 100.0, view.sim_hits, view.sim_resolved_shots,
-              msnap.fire_duty * 100.0, p_v, d_geo, d_conf, msnap.yaw_err_rms * 180 / M_PI,
+              msnap.fire_duty * 100.0, p_v, d_geo, d_conf, d_edge, msnap.yaw_err_rms * 180 / M_PI,
               last_gt_dxy.x(), last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
             last_plan_report = now;
             if (enable_profile) prof.dump_and_clear();

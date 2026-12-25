@@ -46,7 +46,7 @@ iae_gain: 1.8
 q_xy_max: 160.0
 q_w_max: 320.0
 ou_lambda: 2.0
-spin_alpha_lookahead_gain: 0.35
+spin_alpha_lookahead_gain: 0.75
 use_harmonic_predictor: true
 harmonic_omega_lag_s: 0.045
 use_trans_predictor: true
@@ -88,7 +88,7 @@ max_fire_angle: 55 # degree
 # 默认档（Normal）：近中距 (<=4.2m) 0.55 兼顾高命中与高输出，远距 (>=5.8m) 抬升至 0.72 默认省弹保命中率；
 # 电控上传高 DPS 标志位（ForceBurst）后跳过远距抬升并统一降阈至 0.35 进入不分远近的高 DPS 压制模式。
 fire_prob_thresh: 0.55
-fire_prob_thresh_far: 0.72
+fire_prob_thresh_far: 0.58
 fire_prob_dist_near: 4.2
 fire_prob_dist_far: 5.8
 # 前哨站最大 DPS 专用火控（固定建筑匀速 2.51 rad/s，不走远距 Peek 抬升与四板步兵 MLP）
