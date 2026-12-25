@@ -21,6 +21,88 @@ class Solver;
 namespace auto_aim
 {
 
+struct UvlNoiseConfig
+{
+  bool enabled = false;  // 默认 false 保持原 max(1.5, 0.20*L) / max(2.5, 0.45*L) / sa=0.45 / sigma_diff=0.15
+  double variance_scale = 1.0;  // 新模型观测方差缩放因子（enabled=false 时固定保持原 0.5 语义）
+  double uv_floor_px = 1.50;
+  double uv_scale = 0.015;
+  double length_floor_px = 2.00;
+  double length_scale = 0.030;
+  double angle_floor_rad = 0.030;
+  double angle_endpoint_sigma_px = 1.50;
+  double angle_min_rad = 0.015;
+  double angle_max_rad = 0.350;
+  double angle_min_length_px = 8.0;
+  double diff_sigma_m = 0.025;
+};
+
+// 解析预设名 ("base" / "A" / "B" / "C" / "D")；成功返回 true 并覆写 cfg，否则返回 false。
+inline bool apply_uvl_noise_profile(const std::string & name, UvlNoiseConfig & cfg)
+{
+  if (name == "base" || name == "BASE" || name == "Base") {
+    cfg.enabled = false;
+    return true;
+  }
+  if (name == "A" || name == "a") {
+    cfg.enabled = true;
+    cfg.uv_floor_px = 3.5;
+    cfg.uv_scale = 0.060;
+    cfg.length_floor_px = 3.0;
+    cfg.length_scale = 0.120;
+    cfg.angle_floor_rad = 0.100;
+    cfg.angle_endpoint_sigma_px = 3.0;
+    cfg.angle_min_rad = 0.050;
+    cfg.angle_max_rad = 0.450;
+    cfg.angle_min_length_px = 8.0;
+    cfg.diff_sigma_m = 0.060;
+    return true;
+  }
+  if (name == "B" || name == "b") {
+    cfg.enabled = true;
+    cfg.uv_floor_px = 2.2;
+    cfg.uv_scale = 0.030;
+    cfg.length_floor_px = 2.5;
+    cfg.length_scale = 0.070;
+    cfg.angle_floor_rad = 0.060;
+    cfg.angle_endpoint_sigma_px = 2.0;
+    cfg.angle_min_rad = 0.020;
+    cfg.angle_max_rad = 0.400;
+    cfg.angle_min_length_px = 8.0;
+    cfg.diff_sigma_m = 0.035;
+    return true;
+  }
+  if (name == "C" || name == "c") {
+    cfg.enabled = true;
+    cfg.uv_floor_px = 1.5;
+    cfg.uv_scale = 0.015;
+    cfg.length_floor_px = 2.0;
+    cfg.length_scale = 0.030;
+    cfg.angle_floor_rad = 0.030;
+    cfg.angle_endpoint_sigma_px = 1.5;
+    cfg.angle_min_rad = 0.015;
+    cfg.angle_max_rad = 0.350;
+    cfg.angle_min_length_px = 8.0;
+    cfg.diff_sigma_m = 0.025;
+    return true;
+  }
+  if (name == "D" || name == "d") {
+    cfg.enabled = true;
+    cfg.uv_floor_px = 1.2;
+    cfg.uv_scale = 0.000;
+    cfg.length_floor_px = 1.7;
+    cfg.length_scale = 0.000;
+    cfg.angle_floor_rad = 0.010;
+    cfg.angle_endpoint_sigma_px = 1.2;
+    cfg.angle_min_rad = 0.010;
+    cfg.angle_max_rad = 0.350;
+    cfg.angle_min_length_px = 8.0;
+    cfg.diff_sigma_m = 0.015;
+    return true;
+  }
+  return false;
+}
+
 class Target
 {
 public:
@@ -84,6 +166,12 @@ public:
   // 可选开关：是否启用 UVL 单板深度差观测（默认开启；仅用于离线审计 A/B 对照）
   void set_use_uvl_diff_measure(bool enable) { use_uvl_diff_measure_ = enable; }
   bool use_uvl_diff_measure() const { return use_uvl_diff_measure_; }
+  void set_uvl_noise_config(const UvlNoiseConfig & cfg) { uvl_noise_cfg_ = cfg; }
+  const UvlNoiseConfig & uvl_noise_config() const { return uvl_noise_cfg_; }
+  double q_xy_adap() const { return q_xy_adap_; }
+  double q_w_adap() const { return q_w_adap_; }
+  double last_lambda_xy() const { return last_lambda_xy_; }
+  double last_lambda_w() const { return last_lambda_w_; }
   void set_alpha_lookahead_gain(double gain) { alpha_lookahead_gain_ = gain; }
   void set_adaptive_q_params(double iae_gain, double q_xy_max, double q_w_max, double ou_lambda)
   {
@@ -91,6 +179,11 @@ public:
     q_xy_max_ = std::clamp(q_xy_max, 8.0, 600.0);
     q_w_max_ = std::clamp(q_w_max, 40.0, 800.0);
     ou_lambda_ = std::clamp(ou_lambda, 0.5, 15.0);
+  }
+  void set_iae_tau_down(double tau_down_xy, double tau_down_w)
+  {
+    iae_tau_down_xy_ = std::clamp(tau_down_xy, 0.02, 2.0);
+    iae_tau_down_w_ = std::clamp(tau_down_w, 0.02, 2.0);
   }
   void set_harmonic_predictor(bool enable, double omega_lag_s = 0.025)
   {
@@ -112,6 +205,7 @@ private:
 
   bool is_switch_ = false, is_converged_ = false;
   bool use_uvl_diff_measure_ = true;
+  UvlNoiseConfig uvl_noise_cfg_{};
   int adaptive_spin_mode_ = 0;
   double alpha_lookahead_gain_ = 0.0;
   double prev_w_ = 0.0;
@@ -126,9 +220,13 @@ private:
   double last_predict_dt_ = 0.01;
   double q_xy_adap_ = 8.0;
   double q_w_adap_ = 40.0;
+  double last_lambda_xy_ = 0.0;
+  double last_lambda_w_ = 0.0;
   int quiet_xy_count_ = 0;
   int quiet_w_count_ = 0;
   double iae_gain_ = 1.2;
+  double iae_tau_down_xy_ = 0.16;
+  double iae_tau_down_w_ = 0.16;
   double q_xy_max_ = 120.0;
   double q_w_max_ = 240.0;
   double ou_lambda_ = 3.5;

@@ -309,6 +309,10 @@ int main(int argc, char * argv[])
     auto_aim::FireDiagnostics diag{};
     double muzzle_yaw_vel = 0.0;
     double muzzle_pitch_vel = 0.0;
+    double q_xy_adap = 0.0;
+    double q_w_adap = 0.0;
+    double lambda_xy = 0.0;
+    double lambda_w = 0.0;
     Eigen::Vector2d gt_dxy = Eigen::Vector2d::Zero();
     bool has_recon = false;
     bool has_gt = false;
@@ -336,7 +340,7 @@ int main(int argc, char * argv[])
            "target_w,target_v_tan,self_speed,self_roll,"
            "ekf_sig_phase,ekf_sig_pos,ekf_sig_r,jumped,"
            "yaw_err_deg,pitch_err_deg,muzzle_yaw_vel,muzzle_pitch_vel,gt_dx,gt_dy,"
-           "p_phys,sigma_y_m,sigma_z_m\n";
+           "p_phys,sigma_y_m,sigma_z_m,sigma_y_ekf_m,q_xy_adap,q_w_adap,lambda_xy,lambda_w\n";
       tools::logger()->info("[Sim] 逐发归因日志写入 {}", dump_shots_path);
     } else {
       tools::logger()->warn("[Sim] 无法打开逐发归因 CSV：{}", dump_shots_path);
@@ -364,7 +368,10 @@ int main(int argc, char * argv[])
                   << rec.diag.yaw_err * R2D << ',' << rec.diag.pitch_err * R2D << ','
                   << rec.muzzle_yaw_vel << ',' << rec.muzzle_pitch_vel << ',' << rec.gt_dxy.x()
                   << ',' << rec.gt_dxy.y() << ',' << rec.diag.p_phys << ',' << rec.diag.sigma_y_m
-                  << ',' << rec.diag.sigma_z_m << '\n';
+                  << ',' << rec.diag.sigma_z_m << ',' << rec.diag.sigma_y_ekf_m << ','
+                  << rec.q_xy_adap << ',' << rec.q_w_adap << ',' << rec.lambda_xy << ','
+                  << rec.lambda_w << '\n';
+    shot_dump_csv.flush();
     pending_dumps.erase(it);
   };
 
@@ -594,6 +601,8 @@ int main(int argc, char * argv[])
       auto next_tick = std::chrono::steady_clock::now();
       auto last_plan_report = next_tick;
       uint64_t diag_ticks = 0, diag_valid = 0, diag_geo = 0, diag_conf = 0, diag_edge = 0;
+      std::vector<double> win_sig_y_tot, win_sig_y_ekf, win_q_xy, win_q_w;
+      uint64_t win_lam_cnt = 0, win_lam_xy_hit = 0, win_lam_w_hit = 0;
       auto last_plan_tick = std::chrono::steady_clock::time_point{};
 
       struct MuzzlePoseSample
@@ -869,6 +878,15 @@ int main(int argc, char * argv[])
               } else if (active_fire) {
                 ++diag_edge;
               }
+              if (plan.diag.valid && opt_target.has_value()) {
+                win_sig_y_tot.push_back(plan.diag.sigma_y_m);
+                win_sig_y_ekf.push_back(plan.diag.sigma_y_ekf_m);
+                win_q_xy.push_back(opt_target->q_xy_adap());
+                win_q_w.push_back(opt_target->q_w_adap());
+                ++win_lam_cnt;
+                if (opt_target->last_lambda_xy() > 5.991) ++win_lam_xy_hit;
+                if (opt_target->last_lambda_w() > 3.841) ++win_lam_w_hit;
+              }
             }
           }
           const double recon_ref_yaw = plan.ref_yaw;
@@ -907,6 +925,12 @@ int main(int argc, char * argv[])
               rec.diag = plan.diag;
               rec.muzzle_yaw_vel = muzzle_yaw_vel;
               rec.muzzle_pitch_vel = muzzle_pitch_vel;
+              if (opt_target.has_value()) {
+                rec.q_xy_adap = opt_target->q_xy_adap();
+                rec.q_w_adap = opt_target->q_w_adap();
+                rec.lambda_xy = opt_target->last_lambda_xy();
+                rec.lambda_w = opt_target->last_lambda_w();
+              }
               rec.gt_dxy = last_gt_dxy;
               pending_dumps.emplace(did, rec);
               recon_sid_to_dump[recon_fired_sid] = did;
@@ -1006,12 +1030,41 @@ int main(int argc, char * argv[])
             const double d_geo = (diag_valid > 0) ? (100.0 * diag_geo / diag_valid) : 0.0;
             const double d_conf = (diag_geo > 0) ? (100.0 * diag_conf / diag_geo) : 0.0;
             const double d_edge = (diag_valid > 0) ? (100.0 * diag_edge / diag_valid) : 0.0;
+            auto vec_mean = [](const std::vector<double> & v) {
+              if (v.empty()) return 0.0;
+              return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
+            };
+            auto vec_med = [](std::vector<double> v) {
+              if (v.empty()) return 0.0;
+              std::sort(v.begin(), v.end());
+              return v[v.size() / 2];
+            };
+            const double sy_tot_mean = vec_mean(win_sig_y_tot);
+            const double sy_tot_med = vec_med(win_sig_y_tot);
+            const double sy_ekf_mean = vec_mean(win_sig_y_ekf);
+            const double sy_ekf_med = vec_med(win_sig_y_ekf);
+            const double qxy_mean = vec_mean(win_q_xy);
+            const double qxy_med = vec_med(win_q_xy);
+            const double qw_mean = vec_mean(win_q_w);
+            const double qw_med = vec_med(win_q_w);
+            const double lxy_pct =
+              (win_lam_cnt > 0) ? (100.0 * win_lam_xy_hit / win_lam_cnt) : 0.0;
+            const double lw_pct =
+              (win_lam_cnt > 0) ? (100.0 * win_lam_w_hit / win_lam_cnt) : 0.0;
+            win_sig_y_tot.clear();
+            win_sig_y_ekf.clear();
+            win_q_xy.clear();
+            win_q_w.clear();
+            win_lam_cnt = 0;
+            win_lam_xy_hit = 0;
+            win_lam_w_hit = 0;
             tools::logger()->info(
               "[Sim] 视觉 {} FPS / 规划 {} Hz，检出装甲 {}，跟踪目标 {}，control={} "
               "cmd_yaw={:.1f}° cmd_pitch={:.1f}° muzzle_yaw={:.1f}° muzzle_pitch={:.1f}° "
               "dist={:.3f}m bearing={:.1f}° w={:.2f} r={:.3f} id={} "
               "recon_hit={:.1f}%({}/{}) sim_hit={:.1f}%({}/{}) "
-              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}% D_edge={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
+              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}% D_edge={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}° "
+              "sig_y={:.4f}/{:.4f}(med {:.4f}/{:.4f}) q=({:.1f},{:.1f},med {:.1f}/{:.1f}) lam=({:.1f}%,{:.1f}%)",
               vf, pf, armor_count, opt_target.has_value() ? 1 : 0, command.control,
               command.yaw * 180 / M_PI, command.pitch * 180 / M_PI, muzzle_ypr[0] * 180 / M_PI,
               muzzle_ypr[1] * 180 / M_PI, distance, target_bearing,
@@ -1020,7 +1073,9 @@ int main(int argc, char * argv[])
               opt_target.has_value() ? opt_target->last_id : -1, msnap.hit_rate * 100.0, msnap.hits,
               msnap.resolved, view.sim_hit_rate * 100.0, view.sim_hits, view.sim_resolved_shots,
               msnap.fire_duty * 100.0, p_v, d_geo, d_conf, d_edge, msnap.yaw_err_rms * 180 / M_PI,
-              last_gt_dxy.x(), last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
+              last_gt_dxy.x(), last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI,
+              sy_tot_mean, sy_ekf_mean, sy_tot_med, sy_ekf_med, qxy_mean, qw_mean, qxy_med, qw_med,
+              lxy_pct, lw_pct);
             last_plan_report = now;
             if (enable_profile) prof.dump_and_clear();
           }

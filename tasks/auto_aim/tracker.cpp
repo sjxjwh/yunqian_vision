@@ -2,6 +2,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
+#include <cstdlib>
 #include <tuple>
 
 #include "tools/logger.hpp"
@@ -33,6 +35,8 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   spin_alpha_lookahead_gain_ =
     yaml["spin_alpha_lookahead_gain"] ? yaml["spin_alpha_lookahead_gain"].as<double>() : 0.0;
   if (yaml["iae_gain"]) iae_gain_ = yaml["iae_gain"].as<double>();
+  if (yaml["iae_tau_down_xy"]) iae_tau_down_xy_ = yaml["iae_tau_down_xy"].as<double>();
+  if (yaml["iae_tau_down_w"]) iae_tau_down_w_ = yaml["iae_tau_down_w"].as<double>();
   if (yaml["q_xy_max"]) q_xy_max_ = yaml["q_xy_max"].as<double>();
   if (yaml["q_w_max"]) q_w_max_ = yaml["q_w_max"].as<double>();
   if (yaml["ou_lambda"]) ou_lambda_ = yaml["ou_lambda"].as<double>();
@@ -50,12 +54,51 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
     trans_predictor_cfg_.pos_lag_s = yaml["trans_pos_lag_s"].as<double>();
   if (yaml["trans_enable_harmonic"])
     trans_predictor_cfg_.enable_harmonic = yaml["trans_enable_harmonic"].as<bool>();
+  if (auto mn = yaml["ekf_measurement_noise"]; mn && mn.IsMap()) {
+    if (mn["enabled"]) uvl_noise_cfg_.enabled = mn["enabled"].as<bool>();
+    if (mn["variance_scale"]) uvl_noise_cfg_.variance_scale = mn["variance_scale"].as<double>();
+    if (mn["uv_floor_px"]) uvl_noise_cfg_.uv_floor_px = mn["uv_floor_px"].as<double>();
+    if (mn["uv_scale"]) uvl_noise_cfg_.uv_scale = mn["uv_scale"].as<double>();
+    if (mn["length_floor_px"]) uvl_noise_cfg_.length_floor_px = mn["length_floor_px"].as<double>();
+    if (mn["length_scale"]) uvl_noise_cfg_.length_scale = mn["length_scale"].as<double>();
+    if (mn["angle_floor_rad"]) uvl_noise_cfg_.angle_floor_rad = mn["angle_floor_rad"].as<double>();
+    if (mn["angle_endpoint_sigma_px"])
+      uvl_noise_cfg_.angle_endpoint_sigma_px = mn["angle_endpoint_sigma_px"].as<double>();
+    if (mn["angle_min_rad"]) uvl_noise_cfg_.angle_min_rad = mn["angle_min_rad"].as<double>();
+    if (mn["angle_max_rad"]) uvl_noise_cfg_.angle_max_rad = mn["angle_max_rad"].as<double>();
+    if (mn["angle_min_length_px"])
+      uvl_noise_cfg_.angle_min_length_px = mn["angle_min_length_px"].as<double>();
+    if (mn["diff_sigma_m"]) uvl_noise_cfg_.diff_sigma_m = mn["diff_sigma_m"].as<double>();
+    uvl_noise_profile_ = uvl_noise_cfg_.enabled ? "yaml" : "base";
+  }
+  if (const char * env = std::getenv("UVL_R_PROFILE"); env != nullptr && env[0] != '\0') {
+    const std::string prof(env);
+    if (apply_uvl_noise_profile(prof, uvl_noise_cfg_)) {
+      uvl_noise_profile_ = prof;
+    } else {
+      tools::logger()->warn("[Tracker] 未知 UVL_R_PROFILE='{}'，忽略并保留当前配置", prof);
+    }
+  }
+  if (const char * vs = std::getenv("UVL_R_VAR_SCALE"); vs != nullptr && vs[0] != '\0') {
+    char * end = nullptr;
+    const double v = std::strtod(vs, &end);
+    if (end != vs && std::isfinite(v) && v > 0.0) {
+      uvl_noise_cfg_.variance_scale = v;
+    } else {
+      tools::logger()->warn("[Tracker] 无效 UVL_R_VAR_SCALE='{}'，忽略并保留当前配置", vs);
+    }
+  }
   tools::logger()->info(
-    "[Tracker] 观测模式: {} | 动态聚焦 ROI: {} | 门控变速 Q: mode={} | 二阶前瞻增益: {:.2f} | "
-    "谐波预测: {} | 平移旁路预测: {}",
+    "[Tracker] 观测模式: {} | UVL_R_PROFILE={} (enabled={}, var_scale={:.3f}) | 动态聚焦 ROI: {} | "
+    "门控变速 Q: mode={} (tau_down=({:.2f},{:.2f})) | 二阶前瞻增益: {:.2f} | 谐波预测: {} | 平移旁路预测: {}",
     use_uvl_ekf_ ? "UVL+Diff 图像重投影" : "YPDA PnP 位姿",
+    uvl_noise_profile_,
+    uvl_noise_cfg_.enabled,
+    uvl_noise_cfg_.enabled ? uvl_noise_cfg_.variance_scale : 0.5,
     use_focus_roi_ ? "开启" : "关闭",
     adaptive_spin_mode_,
+    iae_tau_down_xy_,
+    iae_tau_down_w_,
     spin_alpha_lookahead_gain_,
     use_harmonic_predictor_ ? "开启" : "关闭",
     trans_predictor_cfg_.enabled ? "开启" : "关闭");
@@ -321,8 +364,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   target_.set_adaptive_spin_mode(adaptive_spin_mode_);
   target_.set_alpha_lookahead_gain(spin_alpha_lookahead_gain_);
   target_.set_adaptive_q_params(iae_gain_, q_xy_max_, q_w_max_, ou_lambda_);
+  target_.set_iae_tau_down(iae_tau_down_xy_, iae_tau_down_w_);
   target_.set_harmonic_predictor(use_harmonic_predictor_, harmonic_omega_lag_s_);
   target_.set_trans_predictor_config(trans_predictor_cfg_);
+  target_.set_uvl_noise_config(uvl_noise_cfg_);
   return true;
 }
 

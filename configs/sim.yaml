@@ -55,6 +55,21 @@ trans_burst_factor: 1.80
 trans_tau_a: 0.15
 trans_pos_lag_s: 0.025
 trans_enable_harmonic: true
+ekf_measurement_noise:
+  enabled: true
+  variance_scale: 1.0
+  uv_floor_px: 2.20
+  uv_scale: 0.030
+  length_floor_px: 2.50
+  length_scale: 0.070
+  angle_floor_rad: 0.060
+  angle_endpoint_sigma_px: 2.00
+  angle_min_rad: 0.020
+  angle_max_rad: 0.400
+  angle_min_length_px: 8.0
+  diff_sigma_m: 0.035
+iae_tau_down_xy: 0.08
+iae_tau_down_w: 0.16
 
 #####-----aimer参数-----#####
 yaw_offset: 0

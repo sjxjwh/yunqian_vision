@@ -45,6 +45,7 @@ struct FireDiagnostics
   int hit_plate_id = -1;        // 命中的装甲板索引（用于区分同板防吞弹与换板瞬间接发）
   float fire_rate_hz = 0.0f;    // 建议射频 (Hz)，0 表示停火
   double sigma_y_m = 0.0;       // 投影至装甲板横向的总等效标准差 (m)
+  double sigma_y_ekf_m = 0.0;   // 其中仅由 EKF 协方差 J_x*P*J_x^T 贡献的横向标准差 (m)
   double sigma_z_m = 0.0;       // 投影至装甲板纵向的总等效标准差 (m)
   bool geo_ok = false;          // 三轴诊断：纯几何可达（不看协方差/概率门控）
   bool conf_ok = false;         // 三轴诊断：条件概率门控通过

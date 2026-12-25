@@ -62,10 +62,14 @@ struct FilterConfig
 {
   int adaptive_spin_mode = 1;
   double iae_gain = 1.8;
+  double iae_tau_down_xy = 0.16;
+  double iae_tau_down_w = 0.16;
   double q_xy_max = 160.0;
   double q_w_max = 320.0;
   double ou_lambda = 2.0;
   double spin_alpha_lookahead_gain = 0.75;
+  bool has_yaml_uvl_noise = false;
+  UvlNoiseConfig yaml_uvl_noise{};
 };
 
 struct AuditStats
@@ -77,6 +81,8 @@ struct AuditStats
   int non_pd_P = 0;
   int diverged_cnt = 0;
   int plate_slip_cnt = 0;
+  int nis_fail_cnt = 0;
+  int bad_converge_cnt = 0;
   int cnt_m8 = 0, cnt_m9 = 0, cnt_m16 = 0, cnt_mother = 0;
 
   std::vector<double> nis_per_m;
@@ -91,6 +97,13 @@ struct AuditStats
   double sum_w_sq = 0.0;
   double sum_diff_innov_sq = 0.0;
   int cnt_diff_innov = 0;
+
+  // IAE 自适应过程噪声与创新卡方触发统计
+  std::vector<double> q_xy_vals;
+  std::vector<double> q_w_vals;
+  int lam_xy_hit = 0;
+  int lam_w_hit = 0;
+  int lam_cnt = 0;
 
   // 白化创新自相关 (严格同 plate id、同维度、连续帧)
   double ac_num_same[2] = {0.0, 0.0};
@@ -215,11 +228,30 @@ FilterConfig load_filter_config(const std::string & cfg_path)
   fc.adaptive_spin_mode =
     yaml["adaptive_spin_mode"] ? yaml["adaptive_spin_mode"].as<int>() : (use_adap ? 1 : 0);
   if (yaml["iae_gain"]) fc.iae_gain = yaml["iae_gain"].as<double>();
+  if (yaml["iae_tau_down_xy"]) fc.iae_tau_down_xy = yaml["iae_tau_down_xy"].as<double>();
+  if (yaml["iae_tau_down_w"]) fc.iae_tau_down_w = yaml["iae_tau_down_w"].as<double>();
   if (yaml["q_xy_max"]) fc.q_xy_max = yaml["q_xy_max"].as<double>();
   if (yaml["q_w_max"]) fc.q_w_max = yaml["q_w_max"].as<double>();
   if (yaml["ou_lambda"]) fc.ou_lambda = yaml["ou_lambda"].as<double>();
   if (yaml["spin_alpha_lookahead_gain"]) {
     fc.spin_alpha_lookahead_gain = yaml["spin_alpha_lookahead_gain"].as<double>();
+  }
+  if (auto mn = yaml["ekf_measurement_noise"]; mn && mn.IsMap()) {
+    fc.has_yaml_uvl_noise = true;
+    auto & c = fc.yaml_uvl_noise;
+    if (mn["enabled"]) c.enabled = mn["enabled"].as<bool>();
+    if (mn["variance_scale"]) c.variance_scale = mn["variance_scale"].as<double>();
+    if (mn["uv_floor_px"]) c.uv_floor_px = mn["uv_floor_px"].as<double>();
+    if (mn["uv_scale"]) c.uv_scale = mn["uv_scale"].as<double>();
+    if (mn["length_floor_px"]) c.length_floor_px = mn["length_floor_px"].as<double>();
+    if (mn["length_scale"]) c.length_scale = mn["length_scale"].as<double>();
+    if (mn["angle_floor_rad"]) c.angle_floor_rad = mn["angle_floor_rad"].as<double>();
+    if (mn["angle_endpoint_sigma_px"])
+      c.angle_endpoint_sigma_px = mn["angle_endpoint_sigma_px"].as<double>();
+    if (mn["angle_min_rad"]) c.angle_min_rad = mn["angle_min_rad"].as<double>();
+    if (mn["angle_max_rad"]) c.angle_max_rad = mn["angle_max_rad"].as<double>();
+    if (mn["angle_min_length_px"]) c.angle_min_length_px = mn["angle_min_length_px"].as<double>();
+    if (mn["diff_sigma_m"]) c.diff_sigma_m = mn["diff_sigma_m"].as<double>();
   }
   return fc;
 }
@@ -233,7 +265,7 @@ struct WhitenedRecord
 
 void run_single_seed(
   const Scenario & sc, const std::vector<FrameTruth> & seq, Solver & solver,
-  const FilterConfig & fcfg, bool use_diff, AuditStats & stats)
+  const FilterConfig & fcfg, const UvlNoiseConfig & uvl_cfg, bool use_diff, AuditStats & stats)
 {
   if (seq.empty()) return;
 
@@ -254,7 +286,9 @@ void run_single_seed(
   tgt.set_adaptive_spin_mode(fcfg.adaptive_spin_mode);
   tgt.set_alpha_lookahead_gain(fcfg.spin_alpha_lookahead_gain);
   tgt.set_adaptive_q_params(fcfg.iae_gain, fcfg.q_xy_max, fcfg.q_w_max, fcfg.ou_lambda);
+  tgt.set_iae_tau_down(fcfg.iae_tau_down_xy, fcfg.iae_tau_down_w);
   tgt.set_use_uvl_diff_measure(use_diff);
+  tgt.set_uvl_noise_config(uvl_cfg);
 
   bool ref_locked = false;
   int k_ref = 0;
@@ -277,6 +311,11 @@ void run_single_seed(
     if (tgt.diverged()) stats.diverged_cnt++;
     if (!updated) continue;
     stats.updated_frames++;
+    stats.q_xy_vals.push_back(tgt.q_xy_adap());
+    stats.q_w_vals.push_back(tgt.q_w_adap());
+    stats.lam_cnt++;
+    if (tgt.last_lambda_xy() > 5.991) stats.lam_xy_hit++;
+    if (tgt.last_lambda_w() > 3.841) stats.lam_w_hit++;
 
     const auto & ekf = tgt.ekf();
     const Eigen::VectorXd & nu = ekf.last_innovation;
@@ -292,6 +331,14 @@ void run_single_seed(
       stats.cnt_mother++;
 
     if (ekf.last_S_regularized) stats.reg_S++;
+    if (!ekf.recent_nis_failures.empty() && ekf.recent_nis_failures.back() != 0) {
+      stats.nis_fail_cnt++;
+    }
+    const int recent_fail_sum = std::accumulate(
+      ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+    if (recent_fail_sum >= static_cast<int>(0.4 * ekf.window_size)) {
+      stats.bad_converge_cnt++;
+    }
 
     // 先验 S = H P^- H^T + R 严格 LLT 正定性检验
     Eigen::LLT<Eigen::MatrixXd> llt_S(S);
@@ -397,6 +444,7 @@ void print_stats_row(
   const double cov_pw =
     s.nees_phiw_per_2.empty() ? 0.0 : 100.0 * s.phiw_in_95 / s.nees_phiw_per_2.size();
   const double nis_cov = s.nis_per_m.empty() ? 0.0 : 100.0 * s.nis_in_95 / s.nis_per_m.size();
+  const double gate_rej_pct = 100.0 * s.nis_fail_cnt / n_upd;
 
   const double rmse_pos = std::sqrt(s.sum_pos_sq / n_upd);
   const double rmse_phi_deg = std::sqrt(s.sum_phi_sq / n_upd) * 180.0 / kPi;
@@ -407,18 +455,27 @@ void print_stats_row(
   const double rho2_all = s.ac_den_all[1] > 1e-12 ? s.ac_num_all[1] / s.ac_den_all[1] : 0.0;
   const double diff_rms =
     s.cnt_diff_innov > 0 ? std::sqrt(s.sum_diff_innov_sq / s.cnt_diff_innov) : 0.0;
+  const double qxy_mean = mean_vec(s.q_xy_vals);
+  const double qxy_p95 = quantile(s.q_xy_vals, 0.95);
+  const double qw_mean = mean_vec(s.q_w_vals);
+  const double qw_p95 = quantile(s.q_w_vals, 0.95);
+  const double lxy_pct = s.lam_cnt > 0 ? 100.0 * s.lam_xy_hit / s.lam_cnt : 0.0;
+  const double lw_pct = s.lam_cnt > 0 ? 100.0 * s.lam_w_hit / s.lam_cnt : 0.0;
 
   fmt::print(
-    "| {:<24} | {:<9} | {:>5.3f} | {:>5.3f} | {:>5.3f} | {:>5.1f}% | {:>6.2f} | {:>5.1f}% | "
-    "{:>6.2f} | {:>5.1f}% | {:>6.4f} | {:>5.2f} | {:>5.3f} | {:>+5.2f}/{:>+5.2f} | {:>3d}/{:<3d} |\n",
-    sc_name, mode, nis_mean, nis_med, nis_p95, nis_cov, nees_p_mean, cov_p, nees_pw_mean, cov_pw,
-    rmse_pos, rmse_phi_deg, rmse_w, rho1, rho2, s.non_pd_S + s.reg_S, s.plate_slip_cnt);
+    "| {:<22} | {:<7} | {:>5.3f} | {:>6.1f}% | {:>6.2f} | {:>5.1f}% | "
+    "{:>6.2f} | {:>5.1f}% | {:>6.4f} | {:>5.2f} | {:>5.3f} | {:>+5.2f}/{:>+5.2f} | {:>2d}/{:>2d}/{:<3d} | "
+    "{:>5.1f} | {:>5.1f} |\n",
+    sc_name, mode, nis_mean, gate_rej_pct, nees_p_mean, cov_p, nees_pw_mean, cov_pw,
+    rmse_pos, rmse_phi_deg, rmse_w, rho1, rho2,
+    s.diverged_cnt, s.non_pd_S + s.reg_S, s.plate_slip_cnt, qxy_mean, qw_mean);
   fmt::print(
-    "    detail: upd={}/{} m8/m9/m16={}/{}/{} div={} nonPD_P={} "
-    "ac_same_pairs=({}/{}) ac_all=({:+.2f}/{:+.2f}, pairs={}/{}) diff_innov_rms={:.4f}m\n",
-    s.updated_frames, s.total_eval_frames, s.cnt_m8, s.cnt_m9, s.cnt_m16, s.diverged_cnt,
-    s.non_pd_P, s.ac_pairs_same[0], s.ac_pairs_same[1], rho1_all, rho2_all, s.ac_pairs_all[0],
-    s.ac_pairs_all[1], diff_rms);
+    "    detail: upd={}/{} med/p95/cov95={:.3f}/{:.3f}/{:.1f}% badCnv={} m8/m9/m16={}/{}/{} "
+    "nonPD_P={} ac_same_pairs=({}/{}) ac_all=({:+.2f}/{:+.2f}) diff_innov_rms={:.4f}m "
+    "q_xy={:.1f}/{:.1f} q_w={:.1f}/{:.1f} lam_xy={:.1f}% lam_w={:.1f}%\n",
+    s.updated_frames, s.total_eval_frames, nis_med, nis_p95, nis_cov, s.bad_converge_cnt,
+    s.cnt_m8, s.cnt_m9, s.cnt_m16, s.non_pd_P, s.ac_pairs_same[0], s.ac_pairs_same[1],
+    rho1_all, rho2_all, diff_rms, qxy_mean, qxy_p95, qw_mean, qw_p95, lxy_pct, lw_pct);
 }
 
 void print_layer2_budget_check()
@@ -481,10 +538,13 @@ int main(int argc, char ** argv)
 
   fmt::print(
     "================ EKF 一致性与 UVL+DiffMeasure 对照审计 ================\n"
-    "config={} | adaptive_spin_mode={} | iae_gain={:.2f} | q_xy_max={:.1f} | q_w_max={:.1f} | "
-    "ou_lambda={:.2f} | alpha_lookahead={:.2f}\n",
-    cfg_path, fcfg.adaptive_spin_mode, fcfg.iae_gain, fcfg.q_xy_max, fcfg.q_w_max, fcfg.ou_lambda,
-    fcfg.spin_alpha_lookahead_gain);
+    "config={} | adaptive_spin_mode={} | iae_gain={:.2f} | iae_tau_down=({:.2f},{:.2f}) | "
+    "q_xy_max={:.1f} | q_w_max={:.1f} | ou_lambda={:.2f} | alpha_lookahead={:.2f} | "
+    "yaml_uvl(present={}, enabled={}, var_scale={:.2f})\n",
+    cfg_path, fcfg.adaptive_spin_mode, fcfg.iae_gain, fcfg.iae_tau_down_xy, fcfg.iae_tau_down_w,
+    fcfg.q_xy_max, fcfg.q_w_max, fcfg.ou_lambda, fcfg.spin_alpha_lookahead_gain,
+    fcfg.has_yaml_uvl_noise, fcfg.yaml_uvl_noise.enabled,
+    fcfg.yaml_uvl_noise.enabled ? fcfg.yaml_uvl_noise.variance_scale : 0.5);
   {
     cv::Point2f cpx;
     const bool ok = solver.world2pixel({3.5, 0.0, 0.0}, cpx);
@@ -531,30 +591,67 @@ int main(int argc, char ** argv)
              scenarios[0].warmup_frames);
 
   fmt::print(
-    "| {:<24} | {:<9} | {:>5} | {:>5} | {:>5} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | "
-    "{:>5} | {:>5} | {:>11} | {:>7} |\n",
-    "Scenario", "Mode", "NIS/m", "Med", "P95", "NIS95%", "NEES_p", "Cov_p", "NEES_w", "Cov_w",
-    "RMSE_p", "R_phi", "R_w", "AC1/AC2", "nPD/slp");
+    "| {:<22} | {:<7} | {:>5} | {:>7} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>5} | {:>5} | "
+    "{:>11} | {:>9} | {:>5} | {:>5} |\n",
+    "Scenario", "Profile", "NIS/m", "GateRej", "NEES_p", "Cov_p", "NEES_w", "Cov_w",
+    "RMSE_p", "R_phi", "R_w", "AC1/AC2", "d/nPD/slp", "q_xy", "q_w");
   fmt::print(
-    "|--------------------------|-----------|-------|-------|-------|--------|--------|--------|--------|"
-    "--------|--------|-------|-------|-------------|---------|\n");
+    "|------------------------|---------|-------|---------|--------|--------|--------|--------|--------|"
+    "-------|-------|-------------|-----------|-------|-------|\n");
 
+  const std::vector<std::tuple<std::string, std::string, double>> profiles{
+    {"base", "base", 0.5},
+    {"B_old", "B", 0.5},
+    {"B_fix", "B", 1.0},
+    {"C_old", "C", 0.5},
+    {"C_fix", "C", 1.0},
+  };
   for (const auto & sc : scenarios) {
-    AuditStats st_diff, st_pure;
+    // 预生成本场景全部种子的观测序列，确保各组 profile 严格配对同源噪声
+    std::vector<std::vector<FrameTruth>> seqs;
+    seqs.reserve(seeds.size());
     for (uint32_t seed : seeds) {
-      const auto seq = generate_sequence(sc, solver, seed);
-      run_single_seed(sc, seq, solver, fcfg, true, st_diff);
-      run_single_seed(sc, seq, solver, fcfg, false, st_pure);
+      seqs.push_back(generate_sequence(sc, solver, seed));
     }
-    print_stats_row(sc.name, "UVL+Diff", st_diff);
-    print_stats_row(sc.name, "Pure_UVL", st_pure);
+    for (const auto & [label, pname, vscale] : profiles) {
+      UvlNoiseConfig uvl_cfg;
+      apply_uvl_noise_profile(pname, uvl_cfg);
+      uvl_cfg.variance_scale = vscale;
+      AuditStats st;
+      for (const auto & seq : seqs) {
+        run_single_seed(sc, seq, solver, fcfg, uvl_cfg, true, st);
+      }
+      print_stats_row(sc.name, label, st);
+    }
+    if (fcfg.has_yaml_uvl_noise) {
+      AuditStats st_yaml;
+      for (const auto & seq : seqs) {
+        run_single_seed(sc, seq, solver, fcfg, fcfg.yaml_uvl_noise, true, st_yaml);
+      }
+      print_stats_row(sc.name, "yaml", st_yaml);
+    }
+    // 附一行 Base Pure_UVL 作为深度差消融参考
+    {
+      UvlNoiseConfig base_cfg;
+      apply_uvl_noise_profile("base", base_cfg);
+      AuditStats st_pure;
+      for (const auto & seq : seqs) {
+        run_single_seed(sc, seq, solver, fcfg, base_cfg, false, st_pure);
+      }
+      print_stats_row(sc.name, "base_p", st_pure);
+    }
+    fmt::print(
+      "|------------------------|---------|-------|---------|--------|--------|--------|--------|--------|"
+      "-------|-------|-------------|-----------|-------|-------|\n");
   }
 
   fmt::print("\n注:\n");
-  fmt::print("  - NIS/m 理想均值 ≈ 1.0 (一致); NIS95% 理想 ≈ 95%; NEES_p=NEES(x,y,z)/3, NEES_w=NEES(phi,w)/2 (理想均值 ≈ 1.0, Cov ≈ 95%)\n");
+  fmt::print("  - NIS/m 理想均值 ≈ 1.0 (一致); GateRej = 单帧 χ²(m) 95% 门控拒绝率 (recent_nis_failures.back()==1, 理想 ≈ 5%); badCnv = 触发 Tracker 40/100 失锁复位帧数\n");
+  fmt::print("  - NEES_p=NEES(x,y,z)/3, NEES_w=NEES(phi,w)/2 (理想均值 ≈ 1.0, Cov ≈ 95%)\n");
   fmt::print("  - RMSE_p 单位 m, R_phi 单位 deg (锁定 k_ref 后 wrap_pi), R_w 单位 rad/s\n");
   fmt::print("  - AC1/AC2 为严格同板号、同观测维度、连续帧白化创新 w_k=L^-1*nu_k 的 lag-1 / lag-2 相关系数 (理想 ≈ 0)\n");
-  fmt::print("  - nPD/slp = 先验 S 非正定或触发正则化次数 / |e_phi|>45° 整板滑移帧数\n");
+  fmt::print("  - d/nPD/slp = diverged 帧数 / 先验 S 非正定或触发正则化次数 / |e_phi|>45° 整板滑移帧数\n");
+  fmt::print("  - base_p 为 Base + Pure_UVL（关闭单板深度差观测）对照行\n");
 
   print_layer2_budget_check();
   return 0;

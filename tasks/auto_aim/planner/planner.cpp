@@ -540,11 +540,12 @@ bool Planner::check_ballistic_hit(
   int near_plate_id = -1;
   double near_y_norm = 0.0, near_z_norm = 0.0, near_cos_inc = 0.0, near_dist = 0.0;
   double best_p_phys = 0.0;
-  double best_sig_y = SIGMA_MIN, best_sig_z = SIGMA_MIN;
+  double best_sig_y = SIGMA_MIN, best_sig_y_ekf = 0.0, best_sig_z = SIGMA_MIN;
   bool margin_hit = false;
   int margin_plate_id = -1;
   double margin_y_norm = 0.0, margin_z_norm = 0.0, margin_cos_inc = 0.0, margin_dist = 0.0;
-  double margin_p_phys = 0.0, margin_sig_y = SIGMA_MIN, margin_sig_z = SIGMA_MIN;
+  double margin_p_phys = 0.0, margin_sig_y = SIGMA_MIN, margin_sig_y_ekf = 0.0,
+         margin_sig_z = SIGMA_MIN;
 
   for (int s = 0; s < 2; ++s) {
     const Eigen::Vector3d & seg_a = segs[s][0];
@@ -637,6 +638,7 @@ bool Planner::check_ballistic_hit(
         Sigma_loc(0, 0) += sig_y_pos * sig_y_pos + sig_y_phase * sig_y_phase + sig_y_rad * sig_y_rad;
         Sigma_loc(1, 1) += sig_pos_z * sig_pos_z;
       }
+      const double sig_y_ekf = std::sqrt(std::max(0.0, Sigma_loc(0, 0)));
 
       // 共享发射延迟抖动：平动与自转在三维合并后统一斜投影，保留交叉相关性
       Eigen::Vector3d v_plate(
@@ -726,6 +728,7 @@ bool Planner::check_ballistic_hit(
       if (cos_inc >= cos_max_inc && p_plate > best_p_phys) {
         best_p_phys = p_plate;
         best_sig_y = sig_y;
+        best_sig_y_ekf = sig_y_ekf;
         best_sig_z = sig_z;
         near_plate_id = static_cast<int>(pi);
         near_y_norm = y_norm;
@@ -745,6 +748,7 @@ bool Planner::check_ballistic_hit(
           near_dist = plate_dist;
           best_p_phys = p_plate;
           best_sig_y = sig_y;
+          best_sig_y_ekf = sig_y_ekf;
           best_sig_z = sig_z;
         }
       }
@@ -762,6 +766,7 @@ bool Planner::check_ballistic_hit(
           margin_dist = plate_dist;
           margin_p_phys = p_plate;
           margin_sig_y = sig_y;
+          margin_sig_y_ekf = sig_y_ekf;
           margin_sig_z = sig_z;
         }
       }
@@ -809,6 +814,7 @@ bool Planner::check_ballistic_hit(
       out_diag->eff_thresh = eff_thresh;
       out_diag->hit_plate_id = near_plate_id;
       out_diag->sigma_y_m = best_sig_y;
+      out_diag->sigma_y_ekf_m = best_sig_y_ekf;
       out_diag->sigma_z_m = best_sig_z;
     }
     const bool in_plate_geo =
@@ -850,6 +856,7 @@ bool Planner::check_ballistic_hit(
       out_diag->p_hit = p_hit;
       out_diag->hit_plate_id = margin_plate_id;
       out_diag->sigma_y_m = margin_sig_y;
+      out_diag->sigma_y_ekf_m = margin_sig_y_ekf;
       out_diag->sigma_z_m = margin_sig_z;
     }
     return true;
@@ -868,6 +875,7 @@ bool Planner::check_ballistic_hit(
     out_diag->delta_logit = delta;
     out_diag->p_hit = p_hit;
     out_diag->sigma_y_m = best_sig_y;
+    out_diag->sigma_y_ekf_m = best_sig_y_ekf;
     out_diag->sigma_z_m = best_sig_z;
   }
   return false;

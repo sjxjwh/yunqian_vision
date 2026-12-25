@@ -43,12 +43,16 @@ private:
   int adaptive_spin_mode_ = 1;
   double spin_alpha_lookahead_gain_ = 0.0;
   double iae_gain_ = 1.2;
+  double iae_tau_down_xy_ = 0.16;
+  double iae_tau_down_w_ = 0.16;
   double q_xy_max_ = 120.0;
   double q_w_max_ = 240.0;
   double ou_lambda_ = 3.5;
   bool use_harmonic_predictor_ = false;
   double harmonic_omega_lag_s_ = 0.025;
   TransPredictorConfig trans_predictor_cfg_{};
+  UvlNoiseConfig uvl_noise_cfg_{};
+  std::string uvl_noise_profile_{"base"};
   int min_detect_count_;
   int max_temp_lost_count_;
   int detect_count_;

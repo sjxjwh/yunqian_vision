@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <tuple>
@@ -537,27 +538,44 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
     auto fill_light = [&](int top_i, int bot_i) {
       const Eigen::Vector4d uvl = points_to_uvl(und[top_i], und[bot_i]);
       const double len_px = std::max(4.0, cv::norm(armor->points[top_i] - armor->points[bot_i]));
-      const double sigma_px = std::max(1.5, 0.20 * len_px);
+      double sigma_px = 0.0;
+      double sl = 0.0;
+      double sa = 0.0;
+      if (uvl_noise_cfg_.enabled) {
+        sigma_px = std::hypot(uvl_noise_cfg_.uv_floor_px, uvl_noise_cfg_.uv_scale * len_px);
+        sl =
+          std::hypot(uvl_noise_cfg_.length_floor_px, uvl_noise_cfg_.length_scale * len_px) / f_avg;
+        const double l_eff = std::max(len_px, uvl_noise_cfg_.angle_min_length_px);
+        sa = std::clamp(
+          std::hypot(
+            uvl_noise_cfg_.angle_floor_rad,
+            std::sqrt(2.0) * uvl_noise_cfg_.angle_endpoint_sigma_px / l_eff),
+          uvl_noise_cfg_.angle_min_rad, uvl_noise_cfg_.angle_max_rad);
+      } else {
+        sigma_px = std::max(1.5, 0.20 * len_px);
+        // 实车灯条端点长度受曝光/阈值影响、角度受小像素高度与外参滚转残差影响，
+        // 对齐 awakening 实车配置（omni/leg.yaml: length_ratio=0.5, angle=0.5）避免误触发 NIS 失锁。
+        sl = std::max(2.5, 0.45 * len_px) / f_avg;
+        sa = 0.45;
+      }
       const double sx = sigma_px / fx;
       const double sy = sigma_px / fy;
-      // 实车灯条端点长度受曝光/阈值影响、角度受小像素高度与外参滚转残差影响，
-      // 对齐 awakening 实车配置（omni/leg.yaml: length_ratio=0.5, angle=0.5）避免误触发 NIS 失锁。
-      const double sl = std::max(2.5, 0.45 * len_px) / f_avg;
-      const double sa = 0.45;
+      const double var_scale = uvl_noise_cfg_.enabled ? uvl_noise_cfg_.variance_scale : 0.5;
       z.segment<4>(row) = uvl;
-      R_dig[row + 0] = 0.5 * sa * sa;
-      R_dig[row + 1] = 0.5 * sx * sx;
-      R_dig[row + 2] = 0.5 * sy * sy;
-      R_dig[row + 3] = 0.5 * sl * sl;
+      R_dig[row + 0] = var_scale * sa * sa;
+      R_dig[row + 1] = var_scale * sx * sx;
+      R_dig[row + 2] = var_scale * sy * sy;
+      R_dig[row + 3] = var_scale * sl * sl;
       row += 4;
     };
     fill_light(0, 3);  // 左灯条: LT -> LB
     fill_light(1, 2);  // 右灯条: RT -> RB
   }
   if (use_diff) {
-    constexpr double kSigmaDiff = 0.15;
+    const double var_scale = uvl_noise_cfg_.enabled ? uvl_noise_cfg_.variance_scale : 0.5;
+    const double sigma_diff = uvl_noise_cfg_.enabled ? uvl_noise_cfg_.diff_sigma_m : 0.15;
     z[row] = depth_diff_obs;
-    R_dig[row] = 0.5 * kSigmaDiff * kSigmaDiff;
+    R_dig[row] = var_scale * sigma_diff * sigma_diff;
   }
 
   auto h = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
@@ -654,6 +672,25 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
     if (
       ekf_.last_K.rows() == 13 && ekf_.last_K.cols() == z_dim && ekf_.last_S.rows() == z_dim &&
       ekf_.last_S.cols() == z_dim && ekf_.last_dx.size() == 13) {
+      static const bool iae_disable = [] {
+        const char * v = std::getenv("EKF_IAE_DISABLE");
+        return v != nullptr && std::string(v) == "1";
+      }();
+      static const auto parse_env_tau = [](const char * name) -> std::optional<double> {
+        const char * v = std::getenv(name);
+        if (v == nullptr || v[0] == '\0') return std::nullopt;
+        char * end = nullptr;
+        const double d = std::strtod(v, &end);
+        return (end != v && std::isfinite(d) && d > 1e-4) ? std::optional<double>(d) : std::nullopt;
+      };
+      static const std::optional<double> env_tau_down_xy = parse_env_tau("EKF_IAE_TAU_DOWN_XY");
+      static const std::optional<double> env_tau_down_w = parse_env_tau("EKF_IAE_TAU_DOWN_W");
+      const double tau_down_xy = env_tau_down_xy.value_or(iae_tau_down_xy_);
+      const double tau_down_w = env_tau_down_w.value_or(iae_tau_down_w_);
+
+      last_lambda_xy_ = 0.0;
+      last_lambda_w_ = 0.0;
+
       Eigen::MatrixXd Kv(3, z_dim);
       Kv.row(0) = ekf_.last_K.row(1);
       Kv.row(1) = ekf_.last_K.row(3);
@@ -673,6 +710,7 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
       if (Cxy(0, 0) > 1e-10 && Cxy(1, 1) > 1e-10 && det_xy > 1e-18) {
         const Eigen::Vector2d Cxy_inv_dv = Cxy.ldlt().solve(dv);
         const double lambda_xy = std::max(0.0, dv.dot(Cxy_inv_dv));
+        last_lambda_xy_ = lambda_xy;
         const double g_xy = std::clamp((lambda_xy - 5.991) / (13.816 - 5.991), 0.0, 1.0);
         const double b_xy = std::max(0.0, dv.squaredNorm() - Cxy.trace()) / (2.0 * dt_eff * dt_eff);
         qxy_target = std::clamp(8.0 + iae_gain_ * g_n * g_xy * b_xy, 8.0, q_xy_max_);
@@ -689,6 +727,7 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
       double qw_target = 40.0;
       if (C(2, 2) > 1e-10) {
         const double lambda_w = (dw * dw) / C(2, 2);
+        last_lambda_w_ = lambda_w;
         const double g_w = std::clamp((lambda_w - 3.841) / (10.828 - 3.841), 0.0, 1.0);
         const double b_w = std::max(0.0, dw * dw - C(2, 2)) / (dt_eff * dt_eff);
         qw_target = std::clamp(40.0 + iae_gain_ * g_n * g_w * b_w, 40.0, q_w_max_);
@@ -701,13 +740,19 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
         quiet_w_count_++;
       }
 
-      // 快升慢降非对称 EMA（tau_up=0.025s, tau_down=0.16s）+ 有限时间精确复位
-      const double a_up = 1.0 - std::exp(-dt_eff / 0.025);
-      const double a_dn = 1.0 - std::exp(-dt_eff / 0.16);
-      q_xy_adap_ += ((qxy_target > q_xy_adap_) ? a_up : a_dn) * (qxy_target - q_xy_adap_);
-      q_w_adap_ += ((qw_target > q_w_adap_) ? a_up : a_dn) * (qw_target - q_w_adap_);
-      if (quiet_xy_count_ >= 40 || (q_xy_adap_ - 8.0) < 0.08) q_xy_adap_ = 8.0;
-      if (quiet_w_count_ >= 40 || (q_w_adap_ - 40.0) < 0.40) q_w_adap_ = 40.0;
+      if (iae_disable) {
+        q_xy_adap_ = 8.0;
+        q_w_adap_ = 40.0;
+      } else {
+        // 快升慢降非对称 EMA（默认 tau_up=0.025s, tau_down_xy=tau_down_w=0.16s）+ 有限时间精确复位
+        const double a_up = 1.0 - std::exp(-dt_eff / 0.025);
+        const double a_dn_xy = 1.0 - std::exp(-dt_eff / tau_down_xy);
+        const double a_dn_w = 1.0 - std::exp(-dt_eff / tau_down_w);
+        q_xy_adap_ += ((qxy_target > q_xy_adap_) ? a_up : a_dn_xy) * (qxy_target - q_xy_adap_);
+        q_w_adap_ += ((qw_target > q_w_adap_) ? a_up : a_dn_w) * (qw_target - q_w_adap_);
+        if (quiet_xy_count_ >= 40 || (q_xy_adap_ - 8.0) < 0.08) q_xy_adap_ = 8.0;
+        if (quiet_w_count_ >= 40 || (q_w_adap_ - 40.0) < 0.40) q_w_adap_ = 40.0;
+      }
     }
   }
 
