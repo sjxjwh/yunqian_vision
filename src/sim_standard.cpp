@@ -5,7 +5,9 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <deque>
 #include <iomanip>
+#include <random>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -486,6 +488,36 @@ int main(int argc, char * argv[])
   base_cfg.default_vel_var = 0.015 * 0.015;
   base_cfg.default_acc_var = 0.25 * 0.25;
   tools::BaseMotionEstimator base_motion_est(base_cfg);
+  // 可选底盘通信延迟模拟（默认全 0 关闭，不影响原仿真行为）：
+  // SIM_CHASSIS_DELAY_MS / SIM_CHASSIS_JITTER_MS / SIM_CHASSIS_RATE_HZ
+  const auto read_env_double = [](const char * name, double def_val) {
+    if (const char * v = std::getenv(name); v && *v) return std::atof(v);
+    return def_val;
+  };
+  const double sim_chassis_delay_ms = std::max(0.0, read_env_double("SIM_CHASSIS_DELAY_MS", 0.0));
+  const double sim_chassis_jitter_ms = std::max(0.0, read_env_double("SIM_CHASSIS_JITTER_MS", 0.0));
+  const double sim_chassis_rate_hz = std::max(0.0, read_env_double("SIM_CHASSIS_RATE_HZ", 0.0));
+  const bool sim_chassis_link_enabled =
+    (sim_chassis_delay_ms > 0.0 || sim_chassis_jitter_ms > 0.0 || sim_chassis_rate_hz > 0.0);
+  struct ChassisLinkSample
+  {
+    uint64_t deliver_ts_ns = 0;
+    uint64_t sample_ts_ns = 0;
+    Eigen::Vector3d vel = Eigen::Vector3d::Zero();
+    double wz = 0.0;
+  };
+  std::deque<ChassisLinkSample> chassis_link_q;
+  std::mt19937 chassis_link_rng(2027);
+  std::normal_distribution<double> chassis_jitter_dist(0.0, sim_chassis_jitter_ms);
+  uint64_t last_chassis_tx_ns = 0;
+  Eigen::Vector3d rx_self_vel = Eigen::Vector3d::Zero();
+  double rx_chassis_wz = 0.0;
+  double rx_chassis_age_ms = 0.0;
+  if (sim_chassis_link_enabled) {
+    tools::logger()->info(
+      "[Sim] 启用底盘 CAN+USB 通信延迟模拟: delay={:.1f}ms jitter={:.1f}ms rate={:.0f}Hz",
+      sim_chassis_delay_ms, sim_chassis_jitter_ms, sim_chassis_rate_hz);
+  }
   uint64_t last_rate_ts_ns = 0;
 
   // 100 Hz 独立 MPC 规划与发指令线程（与 src/standard_mpc.cpp 同构，消除视觉帧保持滞后）
@@ -1027,10 +1059,38 @@ int main(int argc, char * argv[])
     }
     last_gimbal_ypr = gimbal_ypr;
     last_muzzle_ypr = muzzle_ypr;
-    const Eigen::Vector3d self_vel = camera.chassis_vel_world();
+    const Eigen::Vector3d self_vel_true = camera.chassis_vel_world();
+    const double chassis_wz_true = camera.chassis_wz();
+    Eigen::Vector3d self_vel = self_vel_true;
+    double chassis_wz_meas = chassis_wz_true;
+    double extra_chassis_age_s = 0.0;
+    if (sim_chassis_link_enabled) {
+      const uint64_t now_ns = camera.timestamp_ns();
+      const uint64_t period_ns =
+        (sim_chassis_rate_hz > 1.0) ? static_cast<uint64_t>(1e9 / sim_chassis_rate_hz) : 0ULL;
+      if (period_ns == 0 || last_chassis_tx_ns == 0 || now_ns >= last_chassis_tx_ns + period_ns) {
+        last_chassis_tx_ns = now_ns;
+        const double j_ms = (sim_chassis_jitter_ms > 0.0) ? chassis_jitter_dist(chassis_link_rng) : 0.0;
+        const double d_ms = std::max(0.0, sim_chassis_delay_ms + j_ms);
+        chassis_link_q.push_back(ChassisLinkSample{
+          now_ns + static_cast<uint64_t>(d_ms * 1e6), now_ns, self_vel_true, chassis_wz_true});
+      }
+      while (!chassis_link_q.empty() && chassis_link_q.front().deliver_ts_ns <= now_ns) {
+        const auto & s = chassis_link_q.front();
+        rx_self_vel = s.vel;
+        rx_chassis_wz = s.wz;
+        rx_chassis_age_ms =
+          (now_ns >= s.sample_ts_ns) ? static_cast<double>(now_ns - s.sample_ts_ns) * 1e-6 : 0.0;
+        chassis_link_q.pop_front();
+      }
+      self_vel = rx_self_vel;
+      chassis_wz_meas = rx_chassis_wz;
+      extra_chassis_age_s = rx_chassis_age_ms * 1e-3;
+    }
     base_motion_est.update_velocity(static_cast<int64_t>(camera.timestamp_ns()), self_vel);
     const auto base_est = base_motion_est.estimate();
     last_rate_ts_ns = camera.timestamp_ns();
+    (void)extra_chassis_age_s;
 
     if (corrector) {
       // 实机同源：每帧把当前 muzzle 姿态与世界系速度推入历史缓冲；launch_count 跳变时由 AimCorrector
@@ -1070,7 +1130,7 @@ int main(int argc, char * argv[])
 
     const auto t_det0 = std::chrono::steady_clock::now();
     const Eigen::Vector3d chassis_rpy = camera.chassis_rpy();
-    const double chassis_wz = camera.chassis_wz();
+    const double chassis_wz = sim_chassis_link_enabled ? chassis_wz_meas : camera.chassis_wz();
     const cv::Rect focus_roi = tracker.focus_roi(img.size(), timestamp, self_vel);
     auto armors = detector.detect(img, focus_roi);
     const auto t_det1 = std::chrono::steady_clock::now();
