@@ -150,3 +150,38 @@
 3. **冻结观测项（实车回放后再决定是否立项）**：
    - **`body_blocked` / 换板重尾**：不通过全局放大 `sig_y` 掩盖；回放时区分“全样本 / 非重尾主分布 / 换板事件 / 遮挡真值一致率”独立统计；
    - **`recon_y - pred_y ~ target_w` 小正斜率**（仿真 `+10~+17 mm/(rad/s)`，已排除自身自旋一阶耦合）：暂不加入经验相位补偿，待实车同步回放复现后再定位。
+
+---
+
+## 附录：三号步兵（`standard3-orin`）实车调试交接卡
+
+> **当前基线**：分支 `standard3-orin`（已 fast-forward 合并 `master`，含 `SP_WITH_OPENVINO`、UVL `R` / IAE 参数化、Singer/OU 精确离散、各向异性 `Q_disp` 及全套零依赖标定脚本）。`configs/standard3.yaml` **尚未改动**，待实车采样拟合后写入。
+
+### 1. 硬件构型与 CAD 初值（来源：`~/桌面/rm2027/RL_WheelLeg/12/总装_urdf_export/robot.urdf`）
+- **底盘**：轮腿（`hip / knee / wheel` + 气弹簧）；**联盟赛暂用老装甲板**，默认 `small_armor_width: 0.135` / `big_armor_width: 0.230` / `lightbar_length: 0.056 m`（上车卡尺复核灯条中心距）。
+- **云台传动**：Yaw 为**张紧同步带**；Pitch 为**精确平行四杆连杆**（理想传动比 **1:1**，`yaw_link → pitch_joint = (0, 0, 0.152 m)`）。
+- **CAD 等效惯量初值**：`J_yaw ≈ 0.0097 kg·m²`（`yaw_link` 0.876 kg + `pitch_link` 1.127 kg 移轴合计）、`J_pitch ≈ 0.0075 kg·m²`。
+- **缺失项**：URDF 不含 `camera_link` / `muzzle_link`，相机外参 `t_camera2gimbal` 与 `muzzle_z_offset` 需实测/CAD 补填。
+
+### 2. 初始趴地调试分工（轮腿趴地、导轮接地）
+- **趴地可直接定下来的项**：
+  1. `tools/calib_imu_health.py`：IMU 零偏/白噪声/漂移率/重力/`use_euler_q` 判定/`frame_dt` 门控（`P95 - P50 < 0.5 ms`）；
+  2. `tools/calib_belt_flex.py`：Yaw 同步带柔性谐振峰 $f_r$ / 阻尼 $\zeta$、Pitch 平行四杆回差；
+  3. `real_gimbal_sysid` + `tools/fit_gimbal_tf.py`：`wn / zeta / tau_d` 与有效角加速度上限（若导轮受反作用力矩轻微滑移，优先用零直流 `yaw_prbs` 或减小扫频幅值）。
+- **站立跑车后必须补复核的项**：
+  1. `disp_q_normal_ratio` 站起后先保持 **`1.0`**（辨识后再酌情放至 `0.80`，**严禁直接抄仿真 `0.15`**）；
+  2. `BaseMotionEstimator`（`acc_tau_s` / `jerk_psd`）须在站立横移 + 升降/坡道录包（`bag_strafe` + `bag_slope`）上重验 NEES。
+
+### 3. 下次重开对话直接可用的命令
+```bash
+# 查看完整清单与安全命令
+./scripts/calib_standard3.sh --mode checklist
+
+# 本地/Orin NX 自测 3 个标定脚本
+./scripts/calib_standard3.sh --mode self-test
+
+# Orin NX 纯 CUDA + TensorRT 编译（免装 OpenVINO）
+cmake -B build -DWITH_OPENVINO=OFF && cmake --build build -j
+```
+- 相关工具：`tools/calib_belt_flex.py`、`tools/calib_imu_health.py`、`tools/calib_armor_and_noise.py`、`scripts/calib_standard3.sh`。
+- 采完 CSV 后直接发给下一次对话做拟合，按输出逐项更新 `configs/standard3.yaml`（**一次只改一个参数族**）。
