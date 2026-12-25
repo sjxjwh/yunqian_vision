@@ -167,7 +167,8 @@
 - **趴地可直接定下来的项**：
   1. `tools/calib_imu_health.py`：IMU 零偏/白噪声/漂移率/重力/`use_euler_q` 判定/`frame_dt` 门控（`P95 - P50 < 0.5 ms`）；
   2. `tools/calib_belt_flex.py`：Yaw 同步带柔性谐振峰 $f_r$ / 阻尼 $\zeta$、Pitch 平行四杆回差；
-  3. `real_gimbal_sysid` + `tools/fit_gimbal_tf.py`：`wn / zeta / tau_d` 与有效角加速度上限（若导轮受反作用力矩轻微滑移，优先用零直流 `yaw_prbs` 或减小扫频幅值）。
+  3. `real_gimbal_sysid` + `tools/fit_gimbal_tf.py`：`wn / zeta / tau_d` 与有效角加速度上限（若导轮受反作用力矩轻微滑移，优先用零直流 `yaw_prbs` 或减小扫频幅值）；
+  4. **底盘独立 IMU 利用**：三号步兵底盘也装有 IMU，做 `calib_belt_flex.py` / `real_gimbal_sysid` 时可同步记录底盘 IMU 角速度 $\omega_{\text{chassis}}$，计算相对角速度 $\omega_{\text{gimbal,rel}} = \omega_{\text{gimbal,imu}} - R_{GB}\,\omega_{\text{chassis,imu}}$ 彻底扣除趴地反作用晃动，同时也可在站立运行阶段直接作为 `BaseMotionEstimator` 的 6 轴 IMU 输入。
 - **站立跑车后必须补复核的项**：
   1. `disp_q_normal_ratio` 站起后先保持 **`1.0`**（辨识后再酌情放至 `0.80`，**严禁直接抄仿真 `0.15`**）；
   2. `BaseMotionEstimator`（`acc_tau_s` / `jerk_psd`）须在站立横移 + 升降/坡道录包（`bag_strafe` + `bag_slope`）上重验 NEES。
