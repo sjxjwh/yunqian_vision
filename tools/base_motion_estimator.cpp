@@ -42,18 +42,52 @@ void BaseMotionEstimator::clamp_acc_norm()
 void BaseMotionEstimator::propagate_step(double dt)
 {
   const Eigen::Matrix3d I3 = Eigen::Matrix3d::Identity();
-  Matrix6d F = Matrix6d::Identity();
-  F.block<3, 3>(0, 3) = dt * I3;
+  const double h = dt;
+  const double x = (cfg_.acc_tau_s > 0.0) ? (h / cfg_.acc_tau_s) : 0.0;
 
-  const double dt2 = dt * dt;
-  const double dt3 = dt2 * dt;
+  double d = 1.0;
+  double A = 1.0;
+  double B = 0.5;
+  double C = 1.0;
+  double D = 1.0 / 3.0;
+  if (x > 0.0) {
+    d = std::exp(-x);
+    A = -std::expm1(-x) / x;
+    B = 0.5 * A * A;
+    C = -std::expm1(-2.0 * x) / (2.0 * x);
+    double S = 0.0;
+    if (x < 0.1) {
+      // Schur 补 S = D - B^2 / C 的 8 阶偶次 Horner 展开，避免小 x 浮点消减
+      const double x2 = x * x;
+      S = 691.0 / 79833600.0;
+      S = -31.0 / 362880.0 + x2 * S;
+      S = 17.0 / 20160.0 + x2 * S;
+      S = -1.0 / 120.0 + x2 * S;
+      S = 1.0 / 12.0 + x2 * S;
+    } else {
+      S = (1.0 - 2.0 * std::tanh(0.5 * x) / x) / (x * x);
+    }
+    D = B * B / C + S;
+  }
+
+  const double b = h * A;
+  Matrix6d F = Matrix6d::Identity();
+  F.block<3, 3>(0, 3) = b * I3;
+  F.block<3, 3>(3, 3) = d * I3;
+
+  const double h2 = h * h;
+  const double h3 = h2 * h;
   const double q = std::max(0.0, cfg_.jerk_psd);
 
+  const double qvv = q * h3 * D;
+  const double qva = q * h2 * B;
+  const double qaa = q * h * C;
+
   Matrix6d Q = Matrix6d::Zero();
-  Q.block<3, 3>(0, 0) = (q * dt3 / 3.0) * I3;
-  Q.block<3, 3>(0, 3) = (q * dt2 / 2.0) * I3;
+  Q.block<3, 3>(0, 0) = qvv * I3;
+  Q.block<3, 3>(0, 3) = qva * I3;
   Q.block<3, 3>(3, 0) = Q.block<3, 3>(0, 3);
-  Q.block<3, 3>(3, 3) = (q * dt) * I3;
+  Q.block<3, 3>(3, 3) = qaa * I3;
 
   x_ = F * x_;
   P_ = F * P_ * F.transpose() + Q;

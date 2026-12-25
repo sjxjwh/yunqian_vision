@@ -105,7 +105,7 @@ linear_damping = 0.0            # linear damping (set to 0 for physics-based dra
 uav_vel = 5.0
 uav_size = 0.5
 [projectile.aerodynamics]
-enabled = false
+enabled = true
 air_density = 1.225             # kg/m^3 - air density at sea level
 drag_coefficient = 0.22516         # Cd - smooth sphere drag coefficient
 wind = [0.0, 0.0, 0.0]          # m/s - wind velocity in world coordinates

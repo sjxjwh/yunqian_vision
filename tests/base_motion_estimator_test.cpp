@@ -181,6 +181,115 @@ int main()
     std::cout << "[PASS] Test 6: BaseMotionEstimate normal_w extraction & guards" << std::endl;
   }
 
+  // Test 7: 精确离散 Singer/OU 传播核（退化等价、半群与噪声一致性、x=0.1 连续性、严格正定性、稳态回归）
+  {
+    auto probe_F = [](double h, double tau_s) {
+      tools::BaseMotionConfig cfg;
+      cfg.jerk_psd = 0.0;
+      cfg.acc_tau_s = tau_s;
+      cfg.max_acc_norm = 0.0;
+      tools::BaseMotionEstimator est(cfg);
+      const Eigen::Matrix3d eps_cov = 1e-12 * Eigen::Matrix3d::Identity();
+      CHECK(est.update_velocity(0, Eigen::Vector3d::Zero(), eps_cov));
+      CHECK(est.update_acceleration(0, Eigen::Vector3d(1.0, 0.0, 0.0), eps_cov));
+      CHECK(est.propagate_to(static_cast<int64_t>(std::llround(h * 1e9))));
+      const auto s = est.estimate();
+      Eigen::Matrix2d F;
+      F << 1.0, s.velocity_W.x(), 0.0, s.acceleration_W.x();
+      return F;
+    };
+
+    auto probe_Q = [](double h, double q, double tau_s) {
+      tools::BaseMotionConfig cfg;
+      cfg.jerk_psd = q;
+      cfg.acc_tau_s = tau_s;
+      cfg.max_acc_norm = 0.0;
+      tools::BaseMotionEstimator est(cfg);
+      const Eigen::Matrix3d eps_cov = 1e-12 * Eigen::Matrix3d::Identity();
+      CHECK(est.update_velocity(0, Eigen::Vector3d::Zero(), eps_cov));
+      CHECK(est.update_acceleration(0, Eigen::Vector3d::Zero(), eps_cov));
+      CHECK(est.propagate_to(static_cast<int64_t>(std::llround(h * 1e9))));
+      const auto P = est.estimate().covariance_pva;
+      Eigen::Matrix2d Q;
+      Q << P(3, 3), P(3, 6), P(6, 3), P(6, 6);
+      return Q;
+    };
+
+    const double q = 120.0;
+    const double h = 0.01;
+    const double tau = 0.12;
+
+    // 7.1 acc_tau_s == 0（以及 < 0）精确等价原无阻尼白 jerk 模型
+    for (double t0 : {0.0, -0.1}) {
+      const Eigen::Matrix2d F0 = probe_F(h, t0);
+      const Eigen::Matrix2d Q0 = probe_Q(h, q, t0);
+      Eigen::Matrix2d F_exp;
+      F_exp << 1.0, h, 0.0, 1.0;
+      Eigen::Matrix2d Q_exp;
+      Q_exp << q * h * h * h / 3.0, q * h * h / 2.0, q * h * h / 2.0, q * h;
+      CHECK((F0 - F_exp).cwiseAbs().maxCoeff() < 1e-10);
+      CHECK((Q0 - Q_exp).cwiseAbs().maxCoeff() < 1e-10);
+    }
+
+    // 7.2 半群性质 F(2h) ≈ F(h)*F(h) 与噪声组合一致性 Q(2h) ≈ F(h)*Q(h)*F(h)^T + Q(h)
+    for (double t_case : {0.0, 0.12, 0.02, 0.50}) {
+      const Eigen::Matrix2d Fh = probe_F(h, t_case);
+      const Eigen::Matrix2d F2h = probe_F(2.0 * h, t_case);
+      const Eigen::Matrix2d Qh = probe_Q(h, q, t_case);
+      const Eigen::Matrix2d Q2h = probe_Q(2.0 * h, q, t_case);
+      CHECK((F2h - Fh * Fh).cwiseAbs().maxCoeff() < 1e-10);
+      const Eigen::Matrix2d Q_comp = Fh * Qh * Fh.transpose() + Qh;
+      CHECK((Q2h - Q_comp).cwiseAbs().maxCoeff() < 1e-10);
+    }
+
+    // 7.3 x = 0.1 两侧连续性
+    {
+      const double h_lo = 0.009999;   // x = 0.09999
+      const double h_hi = 0.010001;   // x = 0.10001
+      const double tau_c = 0.10;
+      const Eigen::Matrix2d Q_lo = probe_Q(h_lo, q, tau_c);
+      const Eigen::Matrix2d Q_hi = probe_Q(h_hi, q, tau_c);
+      const double rel_diff_vv = std::abs(Q_hi(0, 0) - Q_lo(0, 0)) / Q_lo(0, 0);
+      const double rel_diff_va = std::abs(Q_hi(0, 1) - Q_lo(0, 1)) / Q_lo(0, 1);
+      const double rel_diff_aa = std::abs(Q_hi(1, 1) - Q_lo(1, 1)) / Q_lo(1, 1);
+      CHECK(rel_diff_vv < 1e-3);
+      CHECK(rel_diff_va < 1e-3);
+      CHECK(rel_diff_aa < 1e-3);
+    }
+
+    // 7.4 严格正定性（跨小 x 到大 x）
+    for (double t_case : {0.0, 100.0, 1.0, 0.12, 0.05, 0.005}) {
+      const Eigen::Matrix2d Qp = probe_Q(h, q, t_case);
+      const double det = Qp(0, 0) * Qp(1, 1) - Qp(0, 1) * Qp(1, 0);
+      CHECK(Qp(1, 1) > 0.0);
+      CHECK(det > 0.0);
+    }
+
+    // 7.5 纯速度观测 100 Hz 稳态回归（sim_standard 配置: jerk_psd=75, sigma_v=0.015；OU P(5,5) ≈ 0.966 vs 无阻尼 ≈ 1.089）
+    {
+      auto run_steady_p55 = [](double tau_s) {
+        tools::BaseMotionConfig cfg;
+        cfg.jerk_psd = 75.0;
+        cfg.default_vel_var = 0.015 * 0.015;
+        cfg.acc_tau_s = tau_s;
+        tools::BaseMotionEstimator est(cfg);
+        const Eigen::Matrix3d cov_v = cfg.default_vel_var * Eigen::Matrix3d::Identity();
+        for (int k = 0; k <= 500; ++k) {
+          const int64_t ts = static_cast<int64_t>(k) * 10000000LL;  // 100 Hz
+          CHECK(est.update_velocity(ts, Eigen::Vector3d::Zero(), cov_v));
+        }
+        return est.estimate().covariance_pva(8, 8);  // P_va(5,5) <-> covariance_pva(8,8)
+      };
+      const double p55_ou = run_steady_p55(tau);
+      const double p55_j = run_steady_p55(0.0);
+      std::cout << "[INFO] 100Hz vel-only steady P(5,5) [q=75, sv=0.015]: OU(tau=0.12)=" << p55_ou
+                << ", jerk(tau=0)=" << p55_j << std::endl;
+      CHECK(std::abs(p55_ou - 0.966) < 0.02);
+      CHECK(std::abs(p55_j - 1.089) < 0.02);
+    }
+    std::cout << "[PASS] Test 7: exact discrete Singer/OU propagation kernel" << std::endl;
+  }
+
   std::cout << "ALL BASE MOTION ESTIMATOR TESTS PASSED!" << std::endl;
   return 0;
 }

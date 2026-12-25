@@ -34,6 +34,11 @@ max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25
 
+# 仿真小装甲板外壳 0.135m，但 vehicle.glb 实际渲染灯条中心距 0.13035m (-3.44%)、灯条长 0.05557m (-0.77%)。
+# 实车 standard3/4 保持默认 0.135/0.056m，待卡尺实测灯条中心距后再填实车 YAML。
+small_armor_width: 0.13035
+lightbar_length: 0.05557
+
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 15

@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -9,24 +10,42 @@
 
 namespace auto_aim
 {
-constexpr double LIGHTBAR_LENGTH = 56e-3;     // m
-constexpr double BIG_ARMOR_WIDTH = 230e-3;    // m
-constexpr double SMALL_ARMOR_WIDTH = 135e-3;  // m
-
-const std::vector<cv::Point3f> BIG_ARMOR_POINTS{
-  {0, BIG_ARMOR_WIDTH / 2, LIGHTBAR_LENGTH / 2},
-  {0, -BIG_ARMOR_WIDTH / 2, LIGHTBAR_LENGTH / 2},
-  {0, -BIG_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2},
-  {0, BIG_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2}};
-const std::vector<cv::Point3f> SMALL_ARMOR_POINTS{
-  {0, SMALL_ARMOR_WIDTH / 2, LIGHTBAR_LENGTH / 2},
-  {0, -SMALL_ARMOR_WIDTH / 2, LIGHTBAR_LENGTH / 2},
-  {0, -SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2},
-  {0, SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2}};
+constexpr double DEFAULT_LIGHTBAR_LENGTH = 56e-3;     // m
+constexpr double DEFAULT_BIG_ARMOR_WIDTH = 230e-3;    // m
+constexpr double DEFAULT_SMALL_ARMOR_WIDTH = 135e-3;  // m
 
 Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3d::Identity())
 {
   auto yaml = YAML::LoadFile(config_path);
+
+  auto read_dim = [&](const char * key, double def, double lo, double hi) {
+    if (!yaml[key]) return def;
+    try {
+      const double v = yaml[key].as<double>();
+      if (std::isfinite(v) && v >= lo && v <= hi) return v;
+    } catch (...) {
+    }
+    tools::logger()->warn("[Solver] {} 非法，回退默认 {:.5f} m", key, def);
+    return def;
+  };
+  lightbar_length_ = read_dim("lightbar_length", DEFAULT_LIGHTBAR_LENGTH, 0.02, 0.20);
+  big_armor_width_ = read_dim("big_armor_width", DEFAULT_BIG_ARMOR_WIDTH, 0.10, 0.40);
+  small_armor_width_ = read_dim("small_armor_width", DEFAULT_SMALL_ARMOR_WIDTH, 0.05, 0.30);
+
+  big_armor_points_ = {
+    {0, static_cast<float>(big_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-big_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-big_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)},
+    {0, static_cast<float>(big_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)}};
+  small_armor_points_ = {
+    {0, static_cast<float>(small_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-small_armor_width_ / 2), static_cast<float>(lightbar_length_ / 2)},
+    {0, static_cast<float>(-small_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)},
+    {0, static_cast<float>(small_armor_width_ / 2), static_cast<float>(-lightbar_length_ / 2)}};
+
+  tools::logger()->info(
+    "[Solver] 灯条 3D 尺寸: small_w={:.5f}m, big_w={:.5f}m, bar_len={:.5f}m",
+    small_armor_width_, big_armor_width_, lightbar_length_);
 
   auto R_gimbal2imubody_data = yaml["R_gimbal2imubody"].as<std::vector<double>>();
   auto R_camera2gimbal_data = yaml["R_camera2gimbal"].as<std::vector<double>>();
@@ -55,7 +74,7 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 void Solver::solve(Armor & armor) const
 {
   const auto & object_points =
-    (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
+    (armor.type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
 
   cv::Vec3d rvec, tvec;
   cv::solvePnP(
@@ -144,7 +163,7 @@ std::vector<cv::Point2f> Solver::reproject_armor(
 
   // reproject
   std::vector<cv::Point2f> image_points;
-  const auto & object_points = (type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
+  const auto & object_points = (type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
   cv::projectPoints(object_points, rvec, tvec, camera_matrix_, distort_coeffs_, image_points);
   return image_points;
 }
@@ -153,7 +172,7 @@ double Solver::oupost_reprojection_error(Armor armor, const double & pitch)
 {
   // solve
   const auto & object_points =
-    (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
+    (armor.type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
 
   cv::Vec3d rvec, tvec;
   cv::solvePnP(
@@ -453,7 +472,7 @@ bool Solver::armor_corners_in_camera(
     *front_facing = (R_armor2camera.col(0).dot(t_armor2camera) > 0.0);
   }
 
-  const auto & object_points = (type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
+  const auto & object_points = (type == ArmorType::big) ? big_armor_points_ : small_armor_points_;
   for (int i = 0; i < 4; ++i) {
     const Eigen::Vector3d p_local(object_points[i].x, object_points[i].y, object_points[i].z);
     pts_cam[i] = R_armor2camera * p_local + t_armor2camera;
@@ -484,7 +503,7 @@ bool Solver::armor_lightbar_depth_diff(const Armor & armor, double & depth_diff)
   // clang-format on
   const Eigen::Matrix3d R_armor2camera =
     R_camera2gimbal_.transpose() * R_gimbal2world_.transpose() * R_armor2world;
-  const double width = (tmp.type == ArmorType::big) ? BIG_ARMOR_WIDTH : SMALL_ARMOR_WIDTH;
+  const double width = (tmp.type == ArmorType::big) ? big_armor_width_ : small_armor_width_;
   // 左灯条中心 (0, +W/2, 0)，右灯条中心 (0, -W/2, 0)，深度差 z_L - z_R = R_cam(2,1) * W
   depth_diff = R_armor2camera(2, 1) * width;
   return std::isfinite(depth_diff);
