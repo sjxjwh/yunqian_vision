@@ -100,6 +100,9 @@ struct SelfMotion
   double voltage_ratio = 1.0;                                  // 有效母线电压比 V_bus / V_nom（默认 1.0）
   Eigen::Vector3d acc = Eigen::Vector3d::Zero();               // 我方云台/底盘世界系线加速度 (m/s^2)
   double snapshot_age_s = 0.0;                                 // 底盘运动状态快照年龄 δ (s)
+  bool has_cov_va = false;                                     // 是否携带来自 BaseMotionEstimator 的联合协方差 P_va
+  Eigen::Matrix<double, 6, 6> cov_va = Eigen::Matrix<double, 6, 6>::Zero();  // 误差顺序 [dv_W, da_W]
+  double jerk_psd = 120.0;                                     // 连续白噪声 jerk 功率谱密度 (m^2/s^5)
 };
 
 struct MotorTNConfig

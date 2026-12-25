@@ -654,22 +654,32 @@ bool Planner::check_ballistic_hit(
       Sigma_loc(0, 0) += sig_y_gun * sig_y_gun + SIGMA_MIN * SIGMA_MIN;
       Sigma_loc(1, 1) += sig_z_gun * sig_z_gun + sig_z_v0 * sig_z_v0 + SIGMA_MIN * SIGMA_MIN;
 
-      // 移动底盘残余速度/加速度前瞻不确定度（静止时严格为零，不影响静止工况校准）：
-      // 覆盖 [t_now, t_now + fly_time + fire_latency_s_] 内的常加速度外推残差与快照滞后 δ，
-      // 经当前装甲板斜投影矩阵 A_loc 映射至板面 (y, z) 坐标。
+      // 移动底盘前瞻位移不确定度：
+      // - 若上游 BaseMotionEstimator 已提供联合协方差 P_va，则严格传播 J*P_va*J^T + q_j*T^5/20*I；
+      // - 否则回退为经验膨胀（静止时严格为零）；
+      // 两种路径均保留完整 2x2 斜投影矩阵 A_loc * cov * A_loc^T 的非对角交叉项。
       const double base_v_xy = active_self_motion_.vel.head<2>().norm();
       const double base_a_xy = active_self_motion_.acc.head<2>().norm();
-      if (base_v_xy > 0.05 || base_a_xy > 0.20) {
+      const Eigen::Matrix2d A_xy = A_loc.leftCols<2>();
+      if (active_self_motion_.has_cov_va) {
+        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        Eigen::Matrix<double, 3, 6> J_b = Eigen::Matrix<double, 3, 6>::Zero();
+        J_b.block<3, 3>(0, 0) = T_b * Eigen::Matrix3d::Identity();
+        J_b.block<3, 3>(0, 3) = (0.5 * T_b * T_b) * Eigen::Matrix3d::Identity();
+        Eigen::Matrix3d cov_disp =
+          J_b * active_self_motion_.cov_va * J_b.transpose();
+        const double t5 = T_b * T_b * T_b * T_b * T_b;
+        cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
+                    Eigen::Matrix3d::Identity();
+        Sigma_loc.noalias() += A_xy * cov_disp.topLeftCorner<2, 2>() * A_xy.transpose();
+      } else if (base_v_xy > 0.05 || base_a_xy > 0.20) {
         const double T_b = std::max(0.0, fly_time + fire_latency_s_);
         const double d_age = std::clamp(active_self_motion_.snapshot_age_s, 0.0, 0.15);
-        // 残余速度不确定度（含打滑/低频滤波滞后）与残余加速度不确定度（jerk/滤波滞后）
         const double sig_vb = 0.06 * base_v_xy + 0.03;
         const double sig_ab = 0.45 * base_a_xy + 0.60;
         const double sig_pb =
           std::hypot(T_b * sig_vb, (0.5 * T_b * T_b + d_age * T_b) * sig_ab);
-        const Eigen::Vector2d diag_proj = A_loc.leftCols<2>().rowwise().squaredNorm();
-        Sigma_loc(0, 0) += (sig_pb * sig_pb) * diag_proj(0);
-        Sigma_loc(1, 1) += (sig_pb * sig_pb) * diag_proj(1);
+        Sigma_loc.noalias() += (sig_pb * sig_pb) * (A_xy * A_xy.transpose());
       }
 
       const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(0, 0)));

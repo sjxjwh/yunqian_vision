@@ -26,6 +26,7 @@
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
+#include "tools/base_motion_estimator.hpp"
 #include "tools/gimbal_csv_logger.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -480,8 +481,11 @@ int main(int argc, char * argv[])
   ProfileWindow prof;
   Eigen::Vector3d last_gimbal_ypr{0, 0, 0};
   Eigen::Vector3d last_muzzle_ypr{0, 0, 0};
-  Eigen::Vector3d last_self_vel{0, 0, 0};
-  Eigen::Vector3d self_acc_filt{0, 0, 0};
+  tools::BaseMotionConfig base_cfg;
+  base_cfg.jerk_psd = 25.0;
+  base_cfg.default_vel_var = 0.015 * 0.015;
+  base_cfg.default_acc_var = 0.25 * 0.25;
+  tools::BaseMotionEstimator base_motion_est(base_cfg);
   uint64_t last_rate_ts_ns = 0;
 
   // 100 Hz 独立 MPC 规划与发指令线程（与 src/standard_mpc.cpp 同构，消除视觉帧保持滞后）
@@ -506,6 +510,9 @@ int main(int argc, char * argv[])
     Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
     Eigen::Vector3d self_vel{0, 0, 0};
     Eigen::Vector3d self_acc{0, 0, 0};
+    bool has_base_cov_va = false;
+    Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
+    double base_jerk_psd = 120.0;
     Eigen::Vector3d chassis_rpy{0, 0, 0};
     double chassis_wz = 0.0;
     std::optional<auto_aim::Target> target;
@@ -573,6 +580,9 @@ int main(int argc, char * argv[])
         Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
         Eigen::Vector3d self_vel{0, 0, 0};
         Eigen::Vector3d self_acc{0, 0, 0};
+        bool has_base_cov_va = false;
+        Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
+        double base_jerk_psd = 120.0;
         Eigen::Vector3d chassis_rpy{0, 0, 0};
         double chassis_wz = 0.0;
         std::optional<auto_aim::Target> opt_target;
@@ -601,6 +611,9 @@ int main(int argc, char * argv[])
             muzzle_in_gimbal = shared.muzzle_in_gimbal;
             self_vel = shared.self_vel;
             self_acc = shared.self_acc;
+            has_base_cov_va = shared.has_base_cov_va;
+            base_cov_va = shared.base_cov_va;
+            base_jerk_psd = shared.base_jerk_psd;
             chassis_rpy = shared.chassis_rpy;
             chassis_wz = shared.chassis_wz;
             opt_target = shared.target;
@@ -645,6 +658,9 @@ int main(int argc, char * argv[])
           self_motion.vel = self_vel;
           self_motion.acc = self_acc;
           self_motion.snapshot_age_s = frame_age_s;
+          self_motion.has_cov_va = has_base_cov_va;
+          self_motion.cov_va = base_cov_va;
+          self_motion.jerk_psd = base_jerk_psd;
           self_motion.roll = gimbal_ypr[2];
           self_motion.pitch = chassis_rpy[1];
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
@@ -1012,17 +1028,8 @@ int main(int argc, char * argv[])
     last_gimbal_ypr = gimbal_ypr;
     last_muzzle_ypr = muzzle_ypr;
     const Eigen::Vector3d self_vel = camera.chassis_vel_world();
-    if (last_rate_ts_ns != 0 && camera.timestamp_ns() > last_rate_ts_ns) {
-      const double dt = static_cast<double>(camera.timestamp_ns() - last_rate_ts_ns) * 1e-9;
-      if (dt > 1e-4 && dt < 0.2) {
-        const Eigen::Vector3d raw_acc = ((self_vel - last_self_vel) / dt).cwiseMax(-12.0).cwiseMin(12.0);
-        const double alpha_a = 1.0 - std::exp(-2.0 * M_PI * 5.0 * dt);
-        self_acc_filt += alpha_a * (raw_acc - self_acc_filt);
-      } else {
-        self_acc_filt.setZero();
-      }
-    }
-    last_self_vel = self_vel;
+    base_motion_est.update_velocity(static_cast<int64_t>(camera.timestamp_ns()), self_vel);
+    const auto base_est = base_motion_est.estimate();
     last_rate_ts_ns = camera.timestamp_ns();
 
     if (corrector) {
@@ -1201,7 +1208,10 @@ int main(int argc, char * argv[])
         // 这里换算到炮口系（吸收 pose_correction 25° 偏置），与 muzzle_origin 严格对齐。
         shared.muzzle_in_gimbal = R_muzzle2world.transpose() * muzzle_origin;
         shared.self_vel = self_vel;
-        shared.self_acc = self_acc_filt;
+        shared.self_acc = base_est.acceleration_W;
+        shared.has_base_cov_va = base_est.initialized && base_est.velocity_valid;
+        shared.base_cov_va = base_est.covariance_pva.block<6, 6>(3, 3);
+        shared.base_jerk_psd = base_motion_est.config().jerk_psd;
         shared.chassis_rpy = chassis_rpy;
         shared.chassis_wz = chassis_wz;
         shared.target = targets.empty() ? std::nullopt : std::optional<auto_aim::Target>(targets.front());
