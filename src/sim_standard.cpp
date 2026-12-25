@@ -484,7 +484,7 @@ int main(int argc, char * argv[])
   Eigen::Vector3d last_gimbal_ypr{0, 0, 0};
   Eigen::Vector3d last_muzzle_ypr{0, 0, 0};
   tools::BaseMotionConfig base_cfg;
-  base_cfg.jerk_psd = 25.0;
+  base_cfg.jerk_psd = 75.0;
   base_cfg.default_vel_var = 0.015 * 0.015;
   base_cfg.default_acc_var = 0.25 * 0.25;
   tools::BaseMotionEstimator base_motion_est(base_cfg);
@@ -504,6 +504,7 @@ int main(int argc, char * argv[])
     uint64_t deliver_ts_ns = 0;
     uint64_t sample_ts_ns = 0;
     Eigen::Vector3d vel = Eigen::Vector3d::Zero();
+    Eigen::Vector3d acc = Eigen::Vector3d::Zero();
     double wz = 0.0;
   };
   std::deque<ChassisLinkSample> chassis_link_q;
@@ -511,6 +512,7 @@ int main(int argc, char * argv[])
   std::normal_distribution<double> chassis_jitter_dist(0.0, sim_chassis_jitter_ms);
   uint64_t last_chassis_tx_ns = 0;
   Eigen::Vector3d rx_self_vel = Eigen::Vector3d::Zero();
+  Eigen::Vector3d rx_self_acc = Eigen::Vector3d::Zero();
   double rx_chassis_wz = 0.0;
   double rx_chassis_age_ms = 0.0;
   if (sim_chassis_link_enabled) {
@@ -1060,8 +1062,10 @@ int main(int argc, char * argv[])
     last_gimbal_ypr = gimbal_ypr;
     last_muzzle_ypr = muzzle_ypr;
     const Eigen::Vector3d self_vel_true = camera.chassis_vel_world();
+    const Eigen::Vector3d self_acc_true = camera.chassis_acc_world();
     const double chassis_wz_true = camera.chassis_wz();
     Eigen::Vector3d self_vel = self_vel_true;
+    Eigen::Vector3d self_acc_meas = self_acc_true;
     double chassis_wz_meas = chassis_wz_true;
     double extra_chassis_age_s = 0.0;
     if (sim_chassis_link_enabled) {
@@ -1073,21 +1077,35 @@ int main(int argc, char * argv[])
         const double j_ms = (sim_chassis_jitter_ms > 0.0) ? chassis_jitter_dist(chassis_link_rng) : 0.0;
         const double d_ms = std::max(0.0, sim_chassis_delay_ms + j_ms);
         chassis_link_q.push_back(ChassisLinkSample{
-          now_ns + static_cast<uint64_t>(d_ms * 1e6), now_ns, self_vel_true, chassis_wz_true});
+          now_ns + static_cast<uint64_t>(d_ms * 1e6), now_ns, self_vel_true, self_acc_true,
+          chassis_wz_true});
       }
       while (!chassis_link_q.empty() && chassis_link_q.front().deliver_ts_ns <= now_ns) {
         const auto & s = chassis_link_q.front();
         rx_self_vel = s.vel;
+        rx_self_acc = s.acc;
         rx_chassis_wz = s.wz;
         rx_chassis_age_ms =
           (now_ns >= s.sample_ts_ns) ? static_cast<double>(now_ns - s.sample_ts_ns) * 1e-6 : 0.0;
         chassis_link_q.pop_front();
       }
       self_vel = rx_self_vel;
+      self_acc_meas = rx_self_acc;
       chassis_wz_meas = rx_chassis_wz;
       extra_chassis_age_s = rx_chassis_age_ms * 1e-3;
     }
-    base_motion_est.update_velocity(static_cast<int64_t>(camera.timestamp_ns()), self_vel);
+    const int64_t obs_ts_ns = static_cast<int64_t>(camera.timestamp_ns());
+    base_motion_est.update_velocity(obs_ts_ns, self_vel);
+    // 注：daedalus 的 chassis_observation.accel_xyz_mps2 目前是同源 v_body 差分，
+    // 按 math-reasoner 审查结论默认不作为独立 KF 观测重复融合；待接入真实独立 IMU 加速度后设
+    // SIM_FUSE_CHASSIS_ACC=1 开启（同时间戳更新，不再加 +1000ns 伪偏移）。
+    static const bool fuse_chassis_acc = [] {
+      const char * v = std::getenv("SIM_FUSE_CHASSIS_ACC");
+      return v && std::string(v) == "1";
+    }();
+    if (fuse_chassis_acc) {
+      base_motion_est.update_acceleration(obs_ts_ns, self_acc_meas);
+    }
     const auto base_est = base_motion_est.estimate();
     last_rate_ts_ns = camera.timestamp_ns();
     (void)extra_chassis_age_s;

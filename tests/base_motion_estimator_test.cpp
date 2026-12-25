@@ -97,8 +97,8 @@ int main()
   {
     tools::BaseMotionEstimator est;
     CHECK(est.update_velocity(10000000, Eigen::Vector3d(1.0, 0.0, 0.0)));
-    CHECK(!est.update_velocity(10000000, Eigen::Vector3d(9.0, 0.0, 0.0)));  // equal ts
-    CHECK(!est.update_velocity(9000000, Eigen::Vector3d(9.0, 0.0, 0.0)));   // older ts
+    CHECK(est.update_velocity(10000000, Eigen::Vector3d(1.0, 0.0, 0.0)));   // same ts allowed
+    CHECK(!est.update_velocity(9000000, Eigen::Vector3d(9.0, 0.0, 0.0)));   // older ts rejected
     CHECK((est.estimate().velocity_W - Eigen::Vector3d(1.0, 0.0, 0.0)).norm() < 1e-9);
 
     CHECK(est.update_velocity(

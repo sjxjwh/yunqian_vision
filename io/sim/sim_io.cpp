@@ -197,6 +197,7 @@ void SimCamera::capture_loop()
       ready_slot_.meta.muzzle_in_gimbal = rx_frame.muzzle_in_gimbal;
       ready_slot_.meta.camera_in_gimbal = rx_frame.camera_in_gimbal;
       ready_slot_.meta.chassis_vel_world = rx_frame.chassis_vel_world;
+      ready_slot_.meta.chassis_acc_world = rx_frame.chassis_acc_world;
       ready_slot_.meta.chassis_rpy = rx_frame.chassis_rpy;
       ready_slot_.meta.chassis_wz = rx_frame.chassis_wz;
       ready_slot_.meta.camera_matrix = rx_frame.camera_matrix;
@@ -229,6 +230,7 @@ void SimCamera::read(cv::Mat & img, std::chrono::steady_clock::time_point & time
   latest_.muzzle_in_gimbal = ready_slot_.meta.muzzle_in_gimbal;
   latest_.camera_in_gimbal = ready_slot_.meta.camera_in_gimbal;
   latest_.chassis_vel_world = ready_slot_.meta.chassis_vel_world;
+  latest_.chassis_acc_world = ready_slot_.meta.chassis_acc_world;
   latest_.chassis_rpy = ready_slot_.meta.chassis_rpy;
   latest_.chassis_wz = ready_slot_.meta.chassis_wz;
   latest_.camera_matrix = ready_slot_.meta.camera_matrix;
@@ -251,6 +253,8 @@ Eigen::Vector3d SimCamera::camera_in_gimbal() const { return latest_.camera_in_g
 Eigen::Vector3d SimCamera::gimbal_in_world() const { return latest_.gimbal_in_world; }
 
 Eigen::Vector3d SimCamera::chassis_vel_world() const { return latest_.chassis_vel_world; }
+
+Eigen::Vector3d SimCamera::chassis_acc_world() const { return latest_.chassis_acc_world; }
 
 Eigen::Vector3d SimCamera::chassis_rpy() const { return latest_.chassis_rpy; }
 

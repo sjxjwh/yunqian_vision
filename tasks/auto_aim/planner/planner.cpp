@@ -671,7 +671,9 @@ bool Planner::check_ballistic_hit(
         const double t5 = T_b * T_b * T_b * T_b * T_b;
         cov_disp += (std::max(0.0, active_self_motion_.jerk_psd) * t5 / 20.0) *
                     Eigen::Matrix3d::Identity();
-        Sigma_loc.noalias() += A_xy * cov_disp.topLeftCorner<2, 2>() * A_xy.transpose();
+        // 使用完整 2x3 斜投影 A_loc * cov_disp * A_loc^T，兼容 RMUC 斜坡非零 roll/pitch 时的
+        // Z 方向位移方差与 XZ/YZ 交叉协方差。
+        Sigma_loc.noalias() += A_loc * cov_disp * A_loc.transpose();
       } else if (base_v_xy > 0.05 || base_a_xy > 0.20) {
         const double T_b = std::max(0.0, fly_time + fire_latency_s_);
         const double d_age = std::clamp(active_self_motion_.snapshot_age_s, 0.0, 0.15);

@@ -60,8 +60,9 @@ public:
   // 云台在 ROS 世界系的位置，单位米。视觉解算把云台当原点，真值比对时用。
   Eigen::Vector3d gimbal_in_world() const;
 
-  // 底盘在 ROS 世界系的瞬时线速度 (m/s) 与欧拉角 [roll, pitch, yaw] (rad)
+  // 底盘在 ROS 世界系的瞬时线速度 (m/s)、去重力线加速度 (m/s^2) 与欧拉角 [roll, pitch, yaw] (rad)
   Eigen::Vector3d chassis_vel_world() const;
+  Eigen::Vector3d chassis_acc_world() const;
   Eigen::Vector3d chassis_rpy() const;
   double chassis_wz() const;
 

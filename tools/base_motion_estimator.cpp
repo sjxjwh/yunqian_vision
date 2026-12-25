@@ -67,17 +67,20 @@ void BaseMotionEstimator::propagate_step(double dt)
 bool BaseMotionEstimator::propagate_to(int64_t ts_ns)
 {
   if (!initialized_) return false;
-  if (ts_ns <= last_ts_ns_) return false;
+  if (ts_ns < last_ts_ns_) return false;
+  if (ts_ns == last_ts_ns_) return true;  // 允许同时间戳多传感器原子更新，不做重复预测
 
   const double dt = static_cast<double>(ts_ns - last_ts_ns_) * 1e-9;
   if (!std::isfinite(dt) || dt <= 0.0) return false;
 
   if (dt > cfg_.max_dt_s) {
-    // 长断帧：不将旧加速度继续大跨度积分，标记降级并放大不确定度
+    // 长断帧：重置加速度并同步清零交叉协方差 P_va / P_av，标记降级
     last_ts_ns_ = ts_ns;
     x_.tail<3>().setZero();
     P_.block<3, 3>(0, 0) += 0.5 * Eigen::Matrix3d::Identity();
-    P_.block<3, 3>(3, 3) += 16.0 * Eigen::Matrix3d::Identity();
+    P_.block<3, 3>(0, 3).setZero();
+    P_.block<3, 3>(3, 0).setZero();
+    P_.block<3, 3>(3, 3) = 25.0 * Eigen::Matrix3d::Identity();
     P_ = 0.5 * (P_ + P_.transpose()).eval();
     acc_valid_ = false;
     degraded_ = true;
@@ -121,7 +124,6 @@ bool BaseMotionEstimator::apply_update_3d(
     degraded_ = true;
     return false;
   }
-  clamp_acc_norm();
   return true;
 }
 
@@ -147,8 +149,8 @@ bool BaseMotionEstimator::update_velocity(
     return true;
   }
 
-  // 非单调时间戳严格拒绝，不覆盖历史状态
-  if (ts_ns <= last_ts_ns_) return false;
+  // 严格拒绝早于当前状态时刻的历史样本，允许同时间戳多传感器联合更新
+  if (ts_ns < last_ts_ns_) return false;
   if (!propagate_to(ts_ns)) return false;
 
   Eigen::Matrix3d R =
@@ -191,7 +193,7 @@ bool BaseMotionEstimator::update_acceleration(
     return true;
   }
 
-  if (ts_ns <= last_ts_ns_) return false;
+  if (ts_ns < last_ts_ns_) return false;
   if (!propagate_to(ts_ns)) return false;
 
   Eigen::Matrix3d R =
@@ -246,7 +248,17 @@ BaseMotionEstimate BaseMotionEstimator::estimate() const
   BaseMotionEstimate out;
   out.timestamp_ns = last_ts_ns_;
   out.velocity_W = x_.head<3>();
-  out.acceleration_W = x_.tail<3>();
+  // 加速度物理限幅置于输出端，避免破坏滤波器内部高斯后验均值与协方差一致性
+  Eigen::Vector3d a_out = x_.tail<3>();
+  if (cfg_.max_acc_norm > 0.0) {
+    const double an = a_out.norm();
+    if (!std::isfinite(an)) {
+      a_out.setZero();
+    } else if (an > cfg_.max_acc_norm && an > 1e-9) {
+      a_out *= (cfg_.max_acc_norm / an);
+    }
+  }
+  out.acceleration_W = a_out;
   out.orientation_WB = q_WB_;
   out.angular_velocity_B = omega_B_;
   out.covariance_pva.setZero();
