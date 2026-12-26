@@ -153,6 +153,36 @@
 
 ---
 
+## 视觉小电脑 + EmberProbe 双端联合标定工作流（台架阶段主流程）
+
+> 适用场景：开发机同时连上**视觉小电脑（Orin NX SSH / 串口）**与**云台 MCU 下载器（EmberProbe）**时，将 Stage 0 / 1 / 2 / 4 的采样、延迟对齐、动力学辨识与辅助排查尽可能自动化；人工主要负责**举标定板 + 当安全员**。
+
+### 1. 联合采集与自动化分工矩阵
+
+| 阶段 | 自动化方式 | 视觉小电脑侧 | EmberProbe（MCU 侧）联合获取 | 仍需人工 |
+|---|---|---|---|---|
+| **Stage 0** 安全基线 / IMU | 半自动 | 串口压测、`calib_imu_health.py`、`frame_dt` 门控 | 静止采 `INS.Accel[0..2]` / `INS.Gyro[0..2]` 核查安装朝向与零偏；烧录前核查模式/力矩/速度 | 确认软限位、遥控器切无力 |
+| **Stage 1** 内参 + 手眼外参 | 半自动 | 串口发多组 yaw/pitch 安全姿态并抓**无损 PNG** + 四元数，拟合 `camera_matrix` / `distort_coeffs` / `R_camera2gimbal` / `t_camera2gimbal` | 并行采原始电机编码器角与四元数，交叉核验 `use_euler_q` / `R_gimbal2imu` 与慢摆斜率 | 举标定板并按需挪到画面四角；卡尺量灯条中心距与 CAD 查 `muzzle_in_gimbal` |
+| **Stage 2** 全链路延迟 | 高度自动 | 并行记录视觉帧时间戳与重构目标角 | 采 IMU/编码器角算 **`camera_latency_ms`**；采 CAN 接收/打包时刻算 **`base_age_ms`**；采拨弹轮/`launch_count` 算 **`fire_latency_s`** 前半段 | 仅实弹复核出膛飞行时间 |
+| **Stage 2.5** EKF 噪声 `R` / IAE | 全自动（离线） | `ekf_consistency_audit` + `calib_armor_and_noise.py noise` | — | 确认是否写入 YAML |
+| **Stage 3** 底盘里程计 / `Q_disp` | 半自动 | `SyncRecorder` 录包 + NEES 离线评估 | 台架/慢速先验证底盘 6 轴 IMU、轮速原始值、`slip_flag` | 动态开车录 `bag_strafe` / `bag_slope` |
+| **Stage 4** 云台动力学 / 同步带 / T-N | 高度自动 | `real_gimbal_sysid` + `fit_gimbal_tf.py` | 高频采 **IMU vs 电机编码器**（喂 `calib_belt_flex.py` 辨识 `f_r`/`zeta`/回差）、采**力矩/电流/转速/`v_bus`**（辨识 `MotorTNConfig`）、监控 `>30 Hz` 扭振与 5–7 Hz 振铃 | 启动前确认无遮挡、摩擦轮关闭、软限位安全 |
+| **Stage 5** 弹道 / `AimCorrector` | 半自动 | `fit_static_ballistic.py` 解耦拟合 | 同步采摩擦轮实时转速、拨弹电流/光电、裁判系统弹速，区分弹速波动与模型偏置 | 测速、摆靶、安全实弹打靶录入落点 |
+
+### 2. ChArUco 自动摆姿抓拍规范（内参 + 手眼联标）
+- **三号步兵标定板规格**：ChArUco **`14×9` 方格（`13×8` 内角点，`DICT_5X5`）**，方格边长 **`20 mm`（`0.020 m`，整板有效区 `280×180 mm`）**。
+- **采集方式**：
+  1. 人工将平整标定板举在相机正前方合适距离（占画面约 1/3～1/2）；
+  2. 由视觉小电脑串口在软限位内以 `--no-fire` 安全模式控制云台逐点摆姿（如 Yaw `±20°`、Pitch `-12°~+15°`），停稳 `0.5~1.0 s` 后自动检测角点并保存**无损 PNG** + 对应云台姿态四元数（中间按需请操作员平移标定板以覆盖画面四角）；
+  3. 一次采集同时输出内参（重投影 `< 0.5 px`，`CALIB_FIX_K3`）与手眼外参 `R/t_camera2gimbal`；若使用仓库 `calibration/calibrate_camera.cpp`，注意其默认为旧 `10×7` 圆点板 + 手动按键流程，ChArUco 优先走 Python 流程（复用 `tools/eval_sim_camera_charuco.py` 检测逻辑）。
+
+### 3. EmberProbe 安全门控与会话路由
+- **桥接路由**：VS Code 中需打开对应电控仓库并启用 EmberProbe Agent 访问；视觉会话如未命中桥接，按需切换工作目录以匹配目标电控仓库。
+- **烧录/暂停硬门控**（严禁跳过）：① 先停视觉控制输出（`pkill -x standard_mpc`）→ ② 请操作员将遥控器切至无力/失能状态 → ③ 调用 `emberprobe.variables_read` 确认力矩为 `0` 且角速度接近 `0` → ④ 方可执行 `flash_program` 或暂停调试；烧录复位后等待 `/dev/ttyACM0` 重新枚举再启动上位机。
+- **禁令**：绕过 EmberProbe 自行调用裸 `openocd` / `gdb`；在 `AUTO_AIM` 运动中或力矩非零时热烧录。
+
+---
+
 ## 附录：三号步兵（`standard3-orin`）实车调试交接卡
 
 > **当前基线**：分支 `standard3-orin`（已 fast-forward 合并 `master`，含 `SP_WITH_OPENVINO`、UVL `R` / IAE 参数化、Singer/OU 精确离散、各向异性 `Q_disp` 及全套零依赖标定脚本）。`configs/standard3.yaml` **尚未改动**，待实车采样拟合后写入。

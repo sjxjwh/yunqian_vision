@@ -116,7 +116,7 @@ pub fn vehicle_controls(
     );
 
     let (mut chassis_transform, mut chassis_data) = chassis.into_inner();
-    let spin_speed = config.vehicle.spin_speed_at(time.elapsed_secs());
+    let spin_speed = crate::spin_profile::self_spin_speed(&config.vehicle, time.elapsed_secs(), dt);
     let mut yaw_input = controller.chassis_yaw;
     if yaw_input.abs() < 1e-6 {
         static SELF_SPIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -196,7 +196,7 @@ pub fn remote_vehicle_controls(
     );
 
     let (mut chassis_transform, mut chassis_data) = chassis.into_inner();
-    let spin_speed = config.vehicle.spin_speed_at(time.elapsed_secs());
+    let spin_speed = crate::spin_profile::enemy_spin_speed(&config.vehicle, time.elapsed_secs(), dt);
     update_chassis_rotation(
         &mut chassis_transform,
         &mut chassis_data,

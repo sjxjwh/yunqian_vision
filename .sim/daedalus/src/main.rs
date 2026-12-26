@@ -6,6 +6,7 @@ mod handler;
 mod robomaster;
 mod scene;
 mod setup;
+mod spin_profile;
 mod statistic;
 mod systems;
 mod telemetry;
