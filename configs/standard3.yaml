@@ -40,15 +40,28 @@ outpost_max_temp_lost_count: 75
 use_uvl_ekf: true         # 图像平面 UVL+深度差 多观测联合更新与图像空间匹配（false=旧 YPDA）
 use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧自动扩回全图）
 use_adaptive_spin_q: true # 门控自适应角加速度过程噪声（常规目标零回归，强队变速小陀螺自动放大 v2）
+ekf_measurement_noise:
+  enabled: true # 2026-12-26 实车旋转视频(sync_uvl_1)二阶差分标定后留系统误差余量的保守档
+  variance_scale: 1.0
+  uv_floor_px: 3.00
+  uv_scale: 0.040
+  length_floor_px: 3.50
+  length_scale: 0.090
+  angle_floor_rad: 0.080
+  angle_endpoint_sigma_px: 2.50
+  angle_min_rad: 0.030
+  angle_max_rad: 0.420
+  angle_min_length_px: 8.0
+  diff_sigma_m: 0.045
 
 #####-----aimer参数-----#####
-yaw_offset: 0.55 # degree (2026-12-26 机械修散布后 @3.0m 偏左1/4块板 ~3.38cm，1.20°->0.55°)
-pitch_offset: 0.60 # degree (2026-12-26 机械修散布后 @3.0m 偏下1/4块板 ~3.13cm，0.0°->0.60°)
+yaw_offset: 1.42 # degree (2026-12-26 静止靶二分 1.15° 与 1.70° 中点)
+pitch_offset: 0.75 # degree (2026-12-26 装单发限位后静止靶偏低~1/4块板 ~2.9cm@3.7m，0.30°->0.75° 抬高+0.45°)
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
-high_speed_delay_time: 0.000 # s (2026-12-26 DT=0.01s量化，0.008与0.014同为1步；改回0.000=0步)
-low_speed_delay_time: 0.000  # s (2026-12-26 DT=0.01s量化，0.008与0.014同为1步；改回0.000=0步)
+high_speed_delay_time: 0.000 # s (2026-12-26 Fc=0.45后滞后24ms->8ms，归零避免旋转过提前)
+low_speed_delay_time: 0.000  # s (2026-12-26 Fc=0.45后滞后24ms->8ms，归零避免旋转过提前)
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # 近距离射击容差，degree
@@ -58,7 +71,7 @@ auto_fire: true # 是否由自瞄控制射击
 
 camera_name: "hikrobot"
 exposure_ms: 3.0
-frame_rate: 100           # 相机出图上限（对齐 MPC 100 Hz，2~3 转/秒工况零丢帧且省 CPU/发热）
+frame_rate: 150           # 相机出图上限（2026-12-26 由 100->150 降低采样等待 5ms->3.33ms 与单帧相位步进）
 gain: 16.9
 vid_pid: "2bdf:0001"
 
@@ -100,13 +113,14 @@ pitch_kd: 0
 
 #####-----planner-----#####
 air_k: 0.02043            # 17mm 弹丸二维耦合二次空气阻力系数 (m^-1)
-fire_latency_s: 0.026     # s (2026-12-26 0.020略滞后、0.032略超前，精确二分至 0.026s)
+fire_latency_s: 0.008     # s (2026-12-26 Fc=0.45后退回0.008s，避免过提前)
+shoot_offset: 0           # 2026-12-26 去掉额外2步(20ms)开火提前
 fire_thresh: 0.0035
-fire_margin: 0.60         # 3D 弹道-装甲面有效命中核心比例（兼顾高命中率与连续开火区间）
-max_fire_angle: 50        # degree，允许开火的最大 3D 入射角（过滤极端大斜角边缘发弹）
+fire_margin: 0.62         # 3D 弹道-装甲面有效命中核心比例 (2026-12-26 由 0.75->0.62 扩至2.6cm边距，滤掉迎面板边缘弹)
+max_fire_angle: 35        # degree (2026-12-26 由 45->35 延迟迎面板入窗开火~40ms，等云台刹稳与板面转正)
 
-max_yaw_acc: 120.0         # rad/s^2 (2026-12-26 辨识实测 301.3 rad/s^2，保守取 120)
-Q_yaw: [2.0e6, 0]
+max_yaw_acc: 200.0         # rad/s^2 (2026-12-26 辨识实测 301.3 rad/s^2，由 120->200 提升换板回拉跟随速度)
+Q_yaw: [6.25e6, 625.0]     # 2026-12-26 仿真消融对齐 sim.yaml，补齐速度权重抑制换板滞后与过冲
 R_yaw: [1]
 # 2026-11-27 实车辨识: wn=33.21, zeta=0.538 (R^2=0.9819)；与速度前馈叠加会放大过冲，先置 0
 gimbal_yaw_wn: 0.0

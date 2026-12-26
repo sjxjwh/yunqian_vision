@@ -1379,7 +1379,7 @@ Plan Planner::plan_impl(
           std::clamp(tools::limit_rad((*gimbal_yp)[0] - prev_gimbal_yp_[0]) / g_dt, -12.0, 12.0);
         const double raw_vp =
           std::clamp(((*gimbal_yp)[1] - prev_gimbal_yp_[1]) / g_dt, -8.0, 8.0);
-        const double alpha_v = 1.0 - std::exp(-2.0 * M_PI * 6.0 * g_dt);
+        const double alpha_v = 1.0 - std::exp(-2.0 * M_PI * 15.0 * g_dt);
         gimbal_vel_filt_[0] += alpha_v * (raw_vy - gimbal_vel_filt_[0]);
         gimbal_vel_filt_[1] += alpha_v * (raw_vp - gimbal_vel_filt_[1]);
       } else {
@@ -1507,13 +1507,36 @@ Plan Planner::plan_impl(
       const bool is_outpost = (hit_now.name == ArmorName::outpost);
       const double cos_max_inc =
         std::cos(is_outpost ? outpost_max_fire_angle_ : max_fire_angle_);
+      const double y_off = yaw_offset_.load(std::memory_order_relaxed);
+      const double p_off = pitch_offset_.load(std::memory_order_relaxed);
+      const double cr = std::cos(active_self_motion_.roll);
+      const double sr = std::sin(active_self_motion_.roll);
+      const double off_y = y_off * cr - p_off * sr;
+      const double off_p = p_off * cr + y_off * sr;
       Target hit_k = hit_now;
       constexpr int kMaxSteps = 15;  // 15 * 10 ms = 150 ms 前瞻倒计时
       for (int k = 1; k <= kMaxSteps; ++k) {
-        hit_k.predict(DT);
+        hit_k.predict_mean_only(DT);
         const int f_idx = std::min(now_idx + k, HORIZON - 1);
-        const double f_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
-        const double f_pitch = traj(2, f_idx);
+        const double ref_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
+        const double ref_pitch = traj(2, f_idx);
+        double f_yaw = ref_yaw - off_y;
+        double f_pitch = ref_pitch + off_p;
+        if (gimbal_yp.has_value()) {
+          const double t_ahead = fire_latency_s_ + k * DT;
+          const double ext_y = std::clamp(gimbal_vel_filt_[0] * t_ahead, -0.35, 0.35);
+          const double ext_p = std::clamp(gimbal_vel_filt_[1] * t_ahead, -0.20, 0.20);
+          const double to_ref_y = tools::limit_rad(ref_yaw - (*gimbal_yp)[0]);
+          const double to_ref_p = ref_pitch - (*gimbal_yp)[1];
+          const double use_dy = (ext_y * to_ref_y > 0.0)
+                                  ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
+                                  : 0.0;
+          const double use_dp = (ext_p * to_ref_p > 0.0)
+                                  ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
+                                  : 0.0;
+          f_yaw = tools::limit_rad((*gimbal_yp)[0] + use_dy - off_y);
+          f_pitch = (*gimbal_yp)[1] + use_dp + off_p;
+        }
         FireDiagnostics tmp_diag{};
         const bool f_ok =
           check_ballistic_hit(hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag);

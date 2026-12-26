@@ -315,10 +315,10 @@ int main(int argc, char * argv[])
       }
       tools::logger()->info(
         "[StandardMPC] {:.1f} fps | mode={} | det={} trk={} | gimbal=({:+.1f}°,{:+.1f}°) | "
-        "plan=({:+.1f}°,{:+.1f}°) ctrl={} fire={}{}",
+        "plan=({:+.1f}°,{:+.1f}°) ctrl={} fire={} ttf={}{}",
         cur_fps, gimbal.str(mode), armors_vis.size(), targets_vis.size(),
         gs.yaw * 180.0 / M_PI, -gs.pitch * 180.0 / M_PI, lp.yaw * 180.0 / M_PI,
-        -lp.pitch * 180.0 / M_PI, lp.control, lp.fire, trk_info);
+        -lp.pitch * 180.0 / M_PI, lp.control, lp.fire, lp.time_to_fire_ms, trk_info);
       frames = 0;
       last_report = now;
     }
