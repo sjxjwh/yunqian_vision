@@ -209,9 +209,9 @@ int main(int argc, char * argv[])
         if (cur_mode == io::GimbalMode::AUTO_AIM) {
           gimbal.send(
             plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch,
-            plan.pitch_vel, plan.pitch_acc);
+            plan.pitch_vel, plan.pitch_acc, plan.time_to_fire_ms);
         } else {
-          gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+          gimbal.send(false, false, 0, 0, 0, 0, 0, 0, 0xFFFF);
         }
 
         std::this_thread::sleep_until(next_tick);

@@ -1495,11 +1495,37 @@ Plan Planner::plan_impl(
     plan.fire_rate_hz =
       recommend_fire_rate_hz(plan.diag.p_hit, plan.diag.eff_thresh, plate_switched, is_outpost);
     plan.diag.fire_rate_hz = plan.fire_rate_hz;
+    plan.time_to_fire_ms = 0;
     if (cur_plate >= 0) last_fire_plate_id_ = cur_plate;
   } else {
     plan.fire_plate_id = -1;
     plan.fire_rate_hz = 0.0f;
     plan.diag.fire_rate_hz = 0.0f;
+    plan.time_to_fire_ms = 0xFFFF;
+    if (plan.control && std::abs(hit_now.ekf_x()[7]) > 0.5) {
+      const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
+      const bool is_outpost = (hit_now.name == ArmorName::outpost);
+      const double cos_max_inc =
+        std::cos(is_outpost ? outpost_max_fire_angle_ : max_fire_angle_);
+      Target hit_k = hit_now;
+      constexpr int kMaxSteps = 15;  // 15 * 10 ms = 150 ms 前瞻倒计时
+      for (int k = 1; k <= kMaxSteps; ++k) {
+        hit_k.predict(DT);
+        const int f_idx = std::min(now_idx + k, HORIZON - 1);
+        const double f_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
+        const double f_pitch = traj(2, f_idx);
+        FireDiagnostics tmp_diag{};
+        const bool f_ok =
+          check_ballistic_hit(hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag);
+        const bool f_fire = use_prob
+                              ? f_ok
+                              : (tmp_diag.valid && tmp_diag.cos_inc >= cos_max_inc && f_ok);
+        if (f_fire) {
+          plan.time_to_fire_ms = static_cast<uint16_t>(std::lround(k * DT * 1000.0));
+          break;
+        }
+      }
+    }
   }
   active_delay_time_ = 0.0;
   return plan;

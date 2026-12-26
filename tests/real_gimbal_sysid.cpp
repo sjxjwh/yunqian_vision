@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -228,7 +229,8 @@ int main(int argc, char * argv[])
   }
   csv << "t_sim_s,t_wall_s,phase,cmd_yaw_rad,muzzle_yaw_rad,cmd_pitch_rad,muzzle_pitch_rad,"
          "cmd_yaw_vel,cmd_yaw_acc,cmd_pitch_vel,cmd_pitch_acc,"
-         "yaw_vel_meas,pitch_vel_meas,bullet_speed,yaw_clamped,pitch_clamped\n";
+         "yaw_vel_meas,pitch_vel_meas,bullet_speed,yaw_clamped,pitch_clamped,"
+         "chassis_yaw_rad,chassis_wz_radps,chassis_pitch_rad,chassis_pitch_rate_radps\n";
 
   tools::Exiter exiter;
   std::unique_ptr<io::Gimbal> gimbal;
@@ -240,6 +242,11 @@ int main(int argc, char * argv[])
     cboard = std::make_unique<io::CBoard>(config_path);
   }
 
+  double ch_yaw = std::numeric_limits<double>::quiet_NaN();
+  double ch_wz = std::numeric_limits<double>::quiet_NaN();
+  double ch_pitch = std::numeric_limits<double>::quiet_NaN();
+  double ch_pr = std::numeric_limits<double>::quiet_NaN();
+
   auto read_state = [&](double & yaw, double & pitch, double & yv, double & pv, double & bs) {
     if (gimbal) {
       auto st = gimbal->state();
@@ -248,6 +255,10 @@ int main(int argc, char * argv[])
       yv = st.yaw_vel;
       pv = st.pitch_vel;
       bs = st.bullet_speed;
+      ch_yaw = st.chassis_yaw;
+      ch_wz = st.chassis_wz;
+      ch_pitch = st.chassis_pitch;
+      ch_pr = st.chassis_pitch_rate;
     } else {
       auto q = cboard->imu_at(std::chrono::steady_clock::now());
       auto ypr = tools::eulers(q, 2, 1, 0);
@@ -256,6 +267,10 @@ int main(int argc, char * argv[])
       yv = 0.0;
       pv = 0.0;
       bs = cboard->bullet_speed;
+      ch_yaw = std::numeric_limits<double>::quiet_NaN();
+      ch_wz = std::numeric_limits<double>::quiet_NaN();
+      ch_pitch = std::numeric_limits<double>::quiet_NaN();
+      ch_pr = std::numeric_limits<double>::quiet_NaN();
     }
   };
 
@@ -459,7 +474,8 @@ int main(int argc, char * argv[])
     csv << std::fixed << std::setprecision(6) << t << ',' << t << ',' << phase << ',' << dyaw
         << ',' << rel_yaw << ',' << dpitch << ',' << rel_pitch << ',' << dyaw_vel << ','
         << dyaw_acc << ',' << dpitch_vel << ',' << dpitch_acc << ',' << cur_yv << ',' << cur_pv
-        << ',' << cur_bs << ',' << yaw_clamped << ',' << pitch_clamped << '\n';
+        << ',' << cur_bs << ',' << yaw_clamped << ',' << pitch_clamped << ',' << ch_yaw << ','
+        << ch_wz << ',' << ch_pitch << ',' << ch_pr << '\n';
     frames++;
 
     next_tick += dt_us;

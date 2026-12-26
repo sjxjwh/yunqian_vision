@@ -445,7 +445,9 @@ bool Target::update_uvl(std::vector<Armor *> & armors, const Solver & solver)
   constexpr double kWCenter = 5.0;
   constexpr double kWAngle = 10.0;
   constexpr double kWSide = 1.0;
-  const double gate = (update_count_ < 10) ? 1000.0 : 300.0;
+  // 完成前两次换板（switch_count_ < 2）前，单板观测下 r/l 不可分且易积累虚假平移漂移，
+  // 保持宽门限避免双板同框或首次换板时因预测间距偏小而被拒收，触发反复失锁重置。
+  const double gate = (update_count_ < 10 || switch_count_ < 2) ? 1000.0 : 300.0;
 
   std::vector<std::tuple<double, size_t, size_t>> edges;
   for (size_t j = 0; j < armors.size(); ++j) {

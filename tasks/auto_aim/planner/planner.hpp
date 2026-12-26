@@ -91,6 +91,7 @@ struct Plan
   float ref_pitch = 0;  // 当前采样时刻的理想弹道 pitch
   float fire_rate_hz = 0.0f;  // 建议射频 (Hz)：结合单板防吞弹上限、p_hit 与强制爆发模式动态规划
   int fire_plate_id = -1;     // 当前锁定击中的装甲板索引（换板时无需等待上块板检测死区）
+  uint16_t time_to_fire_ms = 0xFFFF;  // 距下次开火窗口倒计时 (ms): 0=立即, 0xFFFF=无效
   FireDiagnostics diag{};
 };
 

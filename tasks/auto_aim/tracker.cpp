@@ -356,8 +356,10 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
     // 避免单板 UVL 观测把深度残差对半灌进 r/l 导致首帧即 r<0 发散。
     // KI-005：只看到单板时 r 与 w 不可分（仅 w*r 可观测），r 先验过宽会锁进 r≈0.11、w≈16 的错解。
     // r 的 std 取 0.03 m，规则内步兵/重装（r 约 0.12~0.35 m）实测均能收敛。
-    const double radius = armor.name == ArmorName::one ? 0.25 : 0.2;
-    Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 25, 0.0009, 0.01, 0.005, 0.04, 0.04}};
+    // r 初值取常规步兵/英雄中位数（0.23 / 0.26 m），std 取 0.04 m（P0=0.0016），
+    // 既覆盖 0.15~0.35 m 实车半径范围，又防止单板阶段滑向 KI-005 错解。
+    const double radius = armor.name == ArmorName::one ? 0.26 : 0.23;
+    Eigen::VectorXd P0_dig{{1, 4, 1, 4, 1, 4, 0.4, 25, 0.0016, 0.01, 0.005, 0.04, 0.04}};
     target_ = Target(armor, t, radius, 4, P0_dig);
   }
 
