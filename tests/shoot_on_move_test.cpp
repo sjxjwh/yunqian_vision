@@ -414,6 +414,17 @@ int main()
     ok &= sup.is_locked_out(t0 + 520 * ms);
     ok &= !sup.is_locked_out(t0 + 530 * ms);
 
+    // 8.6 审计守恒校验（五态划分、边沿守恒、起步守恒、零单调/恒等违规）
+    const auto & a = sup.audit();
+    ok &= (a.ticks_total == a.state_partition_sum());
+    ok &= (a.cold_rising_edges + a.warm_rising_edges == a.rising_edges);
+    ok &= (a.cold_rising_edges == 2 && a.warm_rising_edges == 1);
+    ok &= (a.completed_cold == 1 && a.completed_warm == 1);
+    ok &= (a.aborted_cold == 1 && a.aborted_warm == 0);
+    ok &= (a.lockout_entries == 1);
+    ok &= (a.remaining_increased == 0 && a.deadline_identity_errors == 0);
+    ok &= (sup.startup_remaining_us(t0 + 520 * ms) == 0);
+
     std::printf("[Test 8] 三态发弹延迟混合自动机(COLD/STARTING/WARM): %s\n", ok ? "PASS" : "FAIL");
     if (!ok) {
       std::cerr << "[FAIL] Test 8 FireLatencySupervisor invariant check failed\n";

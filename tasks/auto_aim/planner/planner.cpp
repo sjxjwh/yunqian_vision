@@ -1523,7 +1523,7 @@ Plan Planner::plan_impl(
   }
   if (latency_sup_.enabled()) {
     if (latency_sup_.is_locked_out(plan_now_us)) plan.fire = false;
-    latency_sup_.commit_output(plan_now_us, plan.fire);
+    latency_sup_.commit_output(plan_now_us, plan.fire, false, true);
   }
   if (plan.fire) {
     const int cur_plate = plan.diag.hit_plate_id;
