@@ -242,6 +242,34 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_latency_s"]) {
     fire_latency_s_ = std::clamp(yaml["fire_latency_s"].as<double>(), 0.0, 0.1);
   }
+  if (yaml["fire_cold_latency_s"]) {
+    const double v = yaml["fire_cold_latency_s"].as<double>();
+    fire_cold_latency_s_ = (v >= 0.0) ? std::clamp(v, 0.0, 0.2) : -1.0;
+  }
+  if (yaml["fire_cold_idle_s"]) {
+    fire_cold_idle_s_ = std::max(0.0, yaml["fire_cold_idle_s"].as<double>());
+  }
+  if (yaml["fire_cold_abort_lock_s"]) {
+    fire_cold_abort_lock_s_ = std::max(0.0, yaml["fire_cold_abort_lock_s"].as<double>());
+  }
+  auto apply_lat_env = [](const char * name, double & dst, double lo, double hi) {
+    if (const char * env = std::getenv(name); env && *env) {
+      char * end = nullptr;
+      const double v = std::strtod(env, &end);
+      if (end != env && std::isfinite(v)) dst = std::clamp(v, lo, hi);
+    }
+  };
+  apply_lat_env("PLANNER_FIRE_LATENCY_S", fire_latency_s_, 0.0, 0.1);
+  apply_lat_env("PLANNER_FIRE_COLD_LATENCY_S", fire_cold_latency_s_, -1.0, 0.2);
+  apply_lat_env("PLANNER_FIRE_COLD_IDLE_S", fire_cold_idle_s_, 0.0, 2.0);
+  apply_lat_env("PLANNER_FIRE_COLD_ABORT_LOCK_S", fire_cold_abort_lock_s_, 0.0, 0.5);
+  set_fire_cold_latency(fire_cold_latency_s_, fire_cold_idle_s_, fire_cold_abort_lock_s_);
+  if (latency_sup_.enabled()) {
+    tools::logger()->info(
+      "[Planner] 三态发弹延迟锁存已启用: warm={:.1f}ms, cold={:.1f}ms, idle={:.0f}ms, abort_lock={:.0f}ms",
+      fire_latency_s_ * 1000.0, fire_cold_latency_s_ * 1000.0, fire_cold_idle_s_ * 1000.0,
+      fire_cold_abort_lock_s_ * 1000.0);
+  }
   if (yaml["disp_q_normal_ratio"]) {
     const double v = yaml["disp_q_normal_ratio"].as<double>();
     if (std::isfinite(v)) disp_q_normal_ratio_ = std::clamp(v, 1e-3, 1.0);
@@ -1326,17 +1354,24 @@ Plan Planner::plan_impl(
   plan.ref_yaw = static_cast<float>(now_aim_yaw);
   plan.ref_pitch = static_cast<float>(now_aim_pitch);
 
-  // 优先从不可变观测快照 target_obs 严格单次正向预测到出膛命中时刻 obs_to_now + fire_latency_s_ + fly_time，
-  // 且我方云台原点仅扣除发射前位移 self_vel * (obs_to_now + fire_latency_s_)，飞行段由 ballistic_point_3d 负责。
+  // 查询当前周期应使用的前瞻延迟：未启用三态锁存时恒等于标量 fire_latency_s_
+  const auto plan_now_t = std::chrono::steady_clock::now();
+  const auto plan_now_us = static_cast<std::int64_t>(
+    std::chrono::duration_cast<std::chrono::microseconds>(plan_now_t.time_since_epoch()).count());
+  const double eff_fire_latency_s =
+    latency_sup_.enabled() ? latency_sup_.eval_delay_s(plan_now_us) : fire_latency_s_;
+
+  // 优先从不可变观测快照 target_obs 严格单次正向预测到出膛命中时刻 obs_to_now + eff_fire_latency_s + fly_time，
+  // 且我方云台原点仅扣除发射前位移 self_vel * (obs_to_now + eff_fire_latency_s)，飞行段由 ballistic_point_3d 负责。
   Target hit_now = anchor;
   if (target_obs.has_value()) {
-    const double launch_hit = obs_to_now + fire_latency_s_;
+    const double launch_hit = obs_to_now + eff_fire_latency_s;
     const double hit_dt = launch_hit + fly_time;
     if (hit_dt > 1e-9) hit_now.predict(hit_dt);
     if (std::abs(launch_hit) > 1e-9) hit_now.shift_position(-base_disp(launch_hit));
   } else {
     // 直接调用 plan(Target, ...) 单测入口：传入 target 位于发射参考时刻，推至出膛命中时刻
-    const double launch_shift = fire_latency_s_ - active_delay_time_;
+    const double launch_shift = eff_fire_latency_s - active_delay_time_;
     const double hit_dt = launch_shift + fly_time;
     if (hit_dt > 1e-9) {
       hit_now.predict(hit_dt);
@@ -1391,7 +1426,7 @@ Plan Planner::plan_impl(
     has_prev_gimbal_ = true;
 
     const int lat_idx =
-      std::clamp(now_idx + static_cast<int>(std::lround(fire_latency_s_ / DT)), 0, HORIZON - 1);
+      std::clamp(now_idx + static_cast<int>(std::lround(eff_fire_latency_s / DT)), 0, HORIZON - 1);
     const double sol_yaw_lat =
       use_causal_yaw
         ? ((lat_idx >= HALF_HORIZON)
@@ -1409,8 +1444,8 @@ Plan Planner::plan_impl(
         : (use_pitch_plant_ ? pitch_solver_->work->x(0, lat_idx)
                             : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale));
 
-    double lead_dy = std::clamp(gimbal_vel_filt_[0] * fire_latency_s_, -0.10, 0.10);
-    double lead_dp = std::clamp(gimbal_vel_filt_[1] * fire_latency_s_, -0.08, 0.08);
+    double lead_dy = std::clamp(gimbal_vel_filt_[0] * eff_fire_latency_s, -0.10, 0.10);
+    double lead_dp = std::clamp(gimbal_vel_filt_[1] * eff_fire_latency_s, -0.08, 0.08);
     // 防止长 fire_latency_s_ 下恒速外推越过 MPC 闭环规划位置（消除换板入窗 30-40ms 假断火与震动放大）
     const double to_sol_y = tools::limit_rad(sol_yaw_lat - (*gimbal_yp)[0]);
     if (lead_dy * to_sol_y > 0.0) {
@@ -1486,6 +1521,10 @@ Plan Planner::plan_impl(
       plan.fire = !blocked_or_steep && ((plan_err < fire_thresh_) || ballistic_ok);
     }
   }
+  if (latency_sup_.enabled()) {
+    if (latency_sup_.is_locked_out(plan_now_us)) plan.fire = false;
+    latency_sup_.commit_output(plan_now_us, plan.fire);
+  }
   if (plan.fire) {
     const int cur_plate = plan.diag.hit_plate_id;
     const bool plate_switched =
@@ -1523,7 +1562,7 @@ Plan Planner::plan_impl(
         double f_yaw = ref_yaw - off_y;
         double f_pitch = ref_pitch + off_p;
         if (gimbal_yp.has_value()) {
-          const double t_ahead = fire_latency_s_ + k * DT;
+          const double t_ahead = eff_fire_latency_s + k * DT;
           const double ext_y = std::clamp(gimbal_vel_filt_[0] * t_ahead, -0.35, 0.35);
           const double ext_p = std::clamp(gimbal_vel_filt_[1] * t_ahead, -0.20, 0.20);
           const double to_ref_y = tools::limit_rad(ref_yaw - (*gimbal_yp)[0]);

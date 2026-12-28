@@ -288,3 +288,29 @@ sim_gimbal_model:
     leso_bandwidth_radps: 18.0
     leso_max_comp_nm: 2.0
     enable_50hz_notch: false
+
+#####-----仿真指令下发与发弹延迟抖动模型（默认关闭，零回归）-----#####
+# 也可通过环境变量覆盖（便于扫描脚本免改 YAML）：
+#   SIM_CMD_DELAY_MS / SIM_CMD_JITTER_MS / SIM_CMD_SPIKE_PROB / SIM_CMD_SPIKE_MS
+#   SIM_FIRE_DELAY_MS / SIM_FIRE_COLD_DELAY_MS / SIM_FIRE_COLD_IDLE_MS
+#   SIM_FIRE_STOP_DELAY_MS / SIM_FIRE_JITTER_MS
+#   SIM_FIRE_UNIFORM_MS / SIM_FIRE_SPIKE_PROB / SIM_FIRE_SPIKE_MS / SIM_DELAY_SEED
+sim_delay_model:
+  enabled: false
+  # 指令下发链路（视觉 PC -> 下位机云台控制器）
+  cmd_delay_ms: 0.0        # 固定单向延迟 (ms)
+  cmd_jitter_ms: 0.0       # 高斯抖动标准差 (ms)
+  cmd_spike_prob: 0.0      # 重尾尖峰概率 [0, 1)
+  cmd_spike_ms: 0.0        # 尖峰附加延迟 (ms)
+  # 发弹链路（fire_advice 边沿 -> 弹丸出膛）
+  # 参考实车：standard4 首发出膛均值 79ms / 中位数 81ms / 拨盘抖动 ~15ms；
+  #          standard3 10Hz 稳态连发 ~26ms
+  fire_delay_ms: 0.0         # 热态持续连发上升沿 (0->1) 基础延迟 (ms)
+  fire_cold_delay_ms: -1.0   # 停转后冷启动首弹 (0->1) 基础延迟 (ms)；<0 表示复用 fire_delay_ms
+  fire_cold_idle_ms: 120.0   # 停火超过该阈值后判定为冷启动 (ms)
+  fire_stop_delay_ms: -1.0   # 下降沿 (1->0) 延迟 (ms)；<0 表示复用 fire_delay_ms
+  fire_jitter_ms: 0.0      # 边沿高斯抖动标准差 (ms)
+  fire_uniform_ms: 0.0     # 上升沿均匀相位分布宽度 T_u (ms)，如 10Hz 拨盘齿距 100ms
+  fire_spike_prob: 0.0     # 上升沿重尾尖峰概率 [0, 1)
+  fire_spike_ms: 0.0       # 上升沿尖峰附加延迟 (ms)
+  seed: 2027001            # 固定种子便于 A/B 可复现扫描

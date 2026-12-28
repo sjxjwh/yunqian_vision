@@ -267,7 +267,9 @@ uint64_t SimCamera::timestamp_ns() const { return latest_.timestamp_ns; }
 talos::ShmClient & SimCamera::client() { return client_; }
 
 SimGimbal::SimGimbal(talos::ShmClient & client, const std::string & config_path)
-: client_(client), gimbal_model_(SimGimbalModel::from_yaml(config_path))
+: client_(client),
+  gimbal_model_(SimGimbalModel::from_yaml(config_path)),
+  delay_model_(SimDelayModel::from_yaml(config_path))
 {
 }
 
@@ -277,7 +279,27 @@ void SimGimbal::send(
 {
   talos::GimbalCmd cmd{};
   cmd.timestamp_ns = timestamp_ns;
-  if (!command.control) {
+
+  // 独立处理指令下发链路延迟/抖动（默认关闭，不影响原有路径）
+  DelayedGimbalCmd eff{
+    command.control, command.yaw, command.pitch, yaw_vel, yaw_acc, pitch_vel, pitch_acc,
+    distance_m};
+  if (delay_model_.has_cmd_delay()) {
+    if (!delay_model_.step_cmd(timestamp_ns, eff, eff)) {
+      // 启动延迟期内尚无已到达指令，按无解处理并推进开火边沿队列
+      (void)delay_model_.step_fire(timestamp_ns, false);
+      cmd.distance_m = talos::NO_SOLUTION_DISTANCE;
+      client_.send(cmd);
+      return;
+    }
+  }
+
+  // 独立处理开火边沿链路延迟/抖动（上升沿支持 高斯+拨盘均匀相位+重尾尖峰）
+  const bool raw_shoot = command.control && command.shoot;
+  const bool eff_shoot =
+    delay_model_.has_fire_delay() ? delay_model_.step_fire(timestamp_ns, raw_shoot) : raw_shoot;
+
+  if (!eff.control) {
     was_controlling_ = false;
     if (gimbal_model_.enabled() && meas_yp.has_value()) {
       gimbal_model_.reset((*meas_yp)[0], (*meas_yp)[1], timestamp_ns);
@@ -287,14 +309,15 @@ void SimGimbal::send(
     return;
   }
 
-  double out_yaw = command.yaw;
-  double out_pitch = command.pitch;
+  double out_yaw = eff.yaw;
+  double out_pitch = eff.pitch;
   if (gimbal_model_.enabled()) {
     if (!was_controlling_ && meas_yp.has_value()) {
       gimbal_model_.reset((*meas_yp)[0], (*meas_yp)[1], timestamp_ns);
     }
     const Eigen::Vector2d sim_yp = gimbal_model_.step(
-      command.yaw, yaw_vel, yaw_acc, command.pitch, pitch_vel, pitch_acc, timestamp_ns, chassis_wz);
+      eff.yaw, eff.yaw_vel, eff.yaw_acc, eff.pitch, eff.pitch_vel, eff.pitch_acc, timestamp_ns,
+      chassis_wz);
     out_yaw = sim_yp[0];
     out_pitch = sim_yp[1];
   }
@@ -312,8 +335,8 @@ void SimGimbal::send(
   // 而视觉 command.pitch 抬头为负，故令 -cmd.pitch_deg = -command.pitch，即 cmd.pitch_deg = command.pitch。
   cmd.yaw_deg = static_cast<float>(out_yaw * RAD2DEG);
   cmd.pitch_deg = static_cast<float>(out_pitch * RAD2DEG);
-  cmd.distance_m = static_cast<float>(distance_m);
-  cmd.fire_advice = command.shoot ? 1 : 0;
+  cmd.distance_m = static_cast<float>(eff.distance_m);
+  cmd.fire_advice = eff_shoot ? 1 : 0;
   client_.send(cmd);
 }
 

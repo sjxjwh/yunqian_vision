@@ -355,6 +355,72 @@ int main()
     }
   }
 
+  // Test 8: 三态发弹延迟混合自动机（COLD / STARTING / WARM）不变量校验
+  {
+    using Sup = auto_aim::FireLatencySupervisor;
+    Sup::Config cfg;
+    cfg.warm_delay_us = 26000;
+    cfg.cold_delay_us = 80000;
+    cfg.idle_thresh_us = 120000;
+    cfg.abort_lock_us = 20000;
+    Sup sup(cfg);
+    sup.reset(1000000, true);  // 1.0s，初始冷态
+
+    bool ok = true;
+    const Sup::TimeUs ms = 1000;
+    const Sup::TimeUs t0 = 1000 * ms;
+
+    // 8.1 初始冷态 -> 80ms
+    ok &= (sup.mode() == Sup::Mode::COLD);
+    ok &= (sup.eval_delay_us(t0) == 80 * ms);
+
+    // 8.2 冷启动上升沿锁存 t_act = t0 + 80ms，剩余延迟严格单调递减 80,70,...,10,0
+    sup.commit_output(t0, true);
+    ok &= (sup.mode() == Sup::Mode::STARTING);
+    for (int k = 1; k <= 7; ++k) {
+      ok &= (sup.eval_delay_us(t0 + k * 10 * ms) == (80 - k * 10) * ms);
+      sup.commit_output(t0 + k * 10 * ms, true);
+      ok &= (sup.mode() == Sup::Mode::STARTING);
+    }
+    ok &= (sup.eval_delay_us(t0 + 80 * ms) == 0);
+    sup.commit_output(t0 + 80 * ms, true);
+    ok &= (sup.mode() == Sup::Mode::WARM);
+    ok &= (sup.eval_delay_us(t0 + 90 * ms) == 26 * ms);
+
+    // 8.3 停火 119ms -> 仍为热态 (26ms)；停火 120ms -> 切回冷态 (80ms)
+    sup.commit_output(t0 + 100 * ms, false);
+    ok &= (sup.mode() == Sup::Mode::WARM);
+    ok &= (sup.eval_delay_us(t0 + 219 * ms) == 26 * ms);
+    ok &= (sup.eval_delay_us(t0 + 220 * ms) == 80 * ms);
+
+    // 8.4 热启动序列 26, 16, 6, 0（不把 26ms 量化为 30ms）
+    const Sup::TimeUs tw = t0 + 150 * ms;
+    sup.commit_output(tw, true);
+    ok &= (sup.mode() == Sup::Mode::STARTING);
+    ok &= (sup.eval_delay_us(tw + 10 * ms) == 16 * ms);
+    sup.commit_output(tw + 10 * ms, true);
+    ok &= (sup.eval_delay_us(tw + 20 * ms) == 6 * ms);
+    sup.commit_output(tw + 20 * ms, true);
+    ok &= (sup.eval_delay_us(tw + 30 * ms) == 0);
+    sup.commit_output(tw + 30 * ms, true);
+    ok &= (sup.mode() == Sup::Mode::WARM);
+
+    // 8.5 STARTING 中止 -> 回到 WARM/OFF 并触发 20ms abort_lock
+    sup.commit_output(t0 + 300 * ms, false);
+    sup.commit_output(t0 + 500 * ms, true);  // 冷启动 80ms
+    ok &= (sup.mode() == Sup::Mode::STARTING);
+    sup.commit_output(t0 + 510 * ms, false);  // 中止
+    ok &= (sup.mode() == Sup::Mode::WARM);
+    ok &= sup.is_locked_out(t0 + 520 * ms);
+    ok &= !sup.is_locked_out(t0 + 530 * ms);
+
+    std::printf("[Test 8] 三态发弹延迟混合自动机(COLD/STARTING/WARM): %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) {
+      std::cerr << "[FAIL] Test 8 FireLatencySupervisor invariant check failed\n";
+      failures++;
+    }
+  }
+
   if (failures == 0) {
     std::printf("ALL SHOOT-ON-MOVE & FIRE WINDOW TESTS PASSED!\n");
     return 0;

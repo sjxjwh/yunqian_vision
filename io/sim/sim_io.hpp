@@ -14,6 +14,7 @@
 
 #include "io/command.hpp"
 #include "io/sim/sim_camera_model.hpp"
+#include "io/sim/sim_delay_model.hpp"
 #include "io/sim/sim_gimbal_model.hpp"
 #include "io/sim/talos_shm.hpp"
 
@@ -136,6 +137,7 @@ public:
 private:
   talos::ShmClient & client_;
   SimGimbalModel gimbal_model_;
+  SimDelayModel delay_model_;
   bool was_controlling_ = false;
 };
 
