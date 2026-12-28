@@ -239,6 +239,15 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_delay_jitter_s"]) {
     fire_delay_jitter_s_ = std::max(0.0, yaml["fire_delay_jitter_s"].as<double>());
   }
+  if (yaml["fire_delay_uniform_s"]) {
+    fire_delay_uniform_s_ = std::max(0.0, yaml["fire_delay_uniform_s"].as<double>());
+  }
+  if (yaml["fire_delay_spike_prob"]) {
+    fire_delay_spike_prob_ = std::clamp(yaml["fire_delay_spike_prob"].as<double>(), 0.0, 1.0);
+  }
+  if (yaml["fire_delay_spike_s"]) {
+    fire_delay_spike_s_ = std::max(0.0, yaml["fire_delay_spike_s"].as<double>());
+  }
   if (yaml["fire_latency_s"]) {
     fire_latency_s_ = std::clamp(yaml["fire_latency_s"].as<double>(), 0.0, 0.1);
   }
@@ -793,9 +802,24 @@ bool Planner::check_ballistic_hit(
 
       const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(0, 0)));
       const double sig_z = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(1, 1)));
-      const double p_plate =
-        gauss_interval_prob(hit.y(), eff_half_w, sig_y) *
-        gauss_interval_prob(hit.z(), eff_half_h, sig_z);
+      double p_plate = 0.0;
+      if (fire_delay_uniform_s_ > 0.0 ||
+          (fire_delay_spike_prob_ > 0.0 && fire_delay_spike_s_ > 0.0)) {
+        // 精确剪切降维：保留 Sigma_loc 相关系数 rho，精确计算均匀相位 + 伯努利重尾尖峰混合概率
+        const double half_tu = 0.5 * fire_delay_uniform_s_;
+        const double rho = std::clamp(Sigma_loc(0, 1) / (sig_y * sig_z), -0.999999, 0.999999);
+        // 与均值为 0 的对称展开对齐：hit 已经按期望延迟预测，均匀分量取 U(-T_u/2, T_u/2)
+        delay_prob::RectProblem rp{
+          hit.y(), hit.z(), sig_y, sig_z, rho, half_tu * j_tau.x(), half_tu * j_tau.y(),
+          eff_half_w, eff_half_h};
+        p_plate = delay_prob::probability_shear_with_spike(
+          rp, fire_delay_spike_prob_, fire_delay_spike_s_ * j_tau.x(),
+          fire_delay_spike_s_ * j_tau.y());
+      } else {
+        p_plate =
+          gauss_interval_prob(hit.y(), eff_half_w, sig_y) *
+          gauss_interval_prob(hit.z(), eff_half_h, sig_z);
+      }
 
       if (cos_inc >= cos_max_inc && p_plate > best_p_phys) {
         best_p_phys = p_plate;

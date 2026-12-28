@@ -7,6 +7,7 @@
 #include <optional>
 #include <utility>
 
+#include "tasks/auto_aim/planner/delay_rect_prob.hpp"
 #include "tasks/auto_aim/planner/fire_latency_supervisor.hpp"
 #include "tasks/auto_aim/planner/fire_mlp.hpp"
 #include "tasks/auto_aim/target.hpp"
@@ -270,6 +271,9 @@ private:
   int last_fire_plate_id_ = -1;
   FireResidualMLP fire_mlp_;
   double fire_delay_jitter_s_ = 0.005;         // 发弹延迟随机抖动标准差 (s)
+  double fire_delay_uniform_s_ = 0.0;          // 发弹均匀相位宽度 T_u (s)；>0 时启用精确剪切降维 P_phys
+  double fire_delay_spike_prob_ = 0.0;         // 重尾尖峰概率 [0, 1)
+  double fire_delay_spike_s_ = 0.0;            // 重尾尖峰附加延迟 (s)
   double fire_latency_s_ = 0.0;                // 热态/默认开火延迟 (s)
   double fire_cold_latency_s_ = -1.0;          // 冷启动首弹延迟 (s)；<0 关闭三态锁存
   double fire_cold_idle_s_ = 0.12;             // 判定冷启动的停火阈值 (s)

@@ -216,3 +216,50 @@ cmake -B build -DWITH_OPENVINO=OFF && cmake --build build -j
 ```
 - 相关工具：`tools/calib_belt_flex.py`、`tools/calib_imu_health.py`、`tools/calib_armor_and_noise.py`、`scripts/calib_standard3.sh`。
 - 采完 CSV 后直接发给下一次对话做拟合，按输出逐项更新 `configs/standard3.yaml`（**一次只改一个参数族**）。
+
+---
+
+## 附录 B：发弹延迟抖动与冷热双态拨盘辨识步骤
+
+> 配套代码：`io/sim/sim_delay_model.hpp`、`tasks/auto_aim/planner/fire_latency_supervisor.hpp`、`tasks/auto_aim/planner/delay_rect_prob.hpp`（全部默认关闭，辨识后按实测回填）。
+
+### 1. 必采字段（保存到仓库外或 `records/`，勿随清理丢失）
+至少记录 **100+ 次** 触发样本（**上升沿 `0→1` 前**必须先记录 `pre_idle_ms`，再清零）：
+
+| 字段 | 说明 |
+|---|---|
+| `t_cmd_tx_us` | 视觉侧实际发出 `fire_advice` 上升/下降沿的时间戳 |
+| `t_mcu_rx_us` | 电控收到并真正应用该边沿的时间戳（分离通信延迟 `cmd_delay / cmd_jitter`） |
+| `t_launch_us` | 实际出膛时刻（500 Hz 摩擦轮掉速探针 / 光电门 / 高速视频） |
+| `pre_idle_ms` | 该次 `0→1` 上升沿**之前**的连续停火时长 |
+| `edge_type` | `1` = 上升沿（`start`），`0` = 下降沿（`stop`） |
+
+### 2. 分档激发与辨识步骤
+1. **扫停火时长 `pre_idle_ms`**（覆盖冷热分界）：
+   `{0, 10, 20, 40, 60, 80, 100, 110, 120, 130, 150, 200, 300, 500} ms`，每档建议 ≥ 10 次重复。
+2. **先拆均值偏差，再拆残差分布**：
+   - 分别统计每档 `delay = t_launch - t_mcu_rx` 的 `mean / median / std / P95 / P99 / max`；
+   - **区分冷/热双态**：若在 `T_idle`（如 `120 ms`）附近明显跳变，取热态均值作 `fire_latency_s`、冷态均值作 `fire_cold_latency_s`、跳变点作 `fire_cold_idle_s`；若呈连续平滑过渡，再考虑一阶指数拟合。
+3. **检查是否含拨盘均匀相位与重尾尖峰**：
+   - 画残差直方图与 `delay mod T_tooth`（如 `10 Hz` 对应 `100 ms`）：
+     - 若接近平坦矩形 → 确认 `fire_latency_s` 是否**已经包含**相位等待均值 `T_tooth/2`（**严禁重复叠加**），再填入 `fire_delay_uniform_s = T_tooth`；
+     - 若存在明显离散高延迟尾部 → 记录发生率 `p` 与附加均值 `Delta_s`，填入 `fire_delay_spike_prob` / `fire_delay_spike_s`；
+     - 检查 lag-1 及 `10` 拍倍数自相关，排除 100 Hz 视觉与 10 Hz 拨盘整数比混叠。
+4. **独立测通信与停火延迟**：
+   - 通信链路：`t_mcu_rx - t_cmd_tx` 的均值/标准差 → 仅用于仿真 `SIM_CMD_DELAY_MS` / `SIM_CMD_JITTER_MS`；
+   - 停火延迟：下降沿 `1→0` 到实际停转 → `SIM_FIRE_STOP_DELAY_MS`（不要假设等于起转延迟）。
+5. **隔离机械非线性误差**：
+   - 在仿真 `sim_delay_model` 中填入辨识出的同分布参数复测命中率；若真机掉点仍远大于仿真，则剩余差距主要来自**机械背隙、摩擦死区或结构共振**，而非时间抖动。
+
+### 3. 回写配置示例（`configs/<robot>.yaml`）
+```yaml
+# 实机启用前先用 --sync-record 与探针原始 CSV 复核
+fire_latency_s: 0.026          # 热态持续连发均值 (s)
+fire_delay_jitter_s: 0.010     # 高斯残差标准差 (s)
+fire_cold_latency_s: 0.080     # 冷启动首弹均值 (s)；设为 -1 关闭三态锁存
+fire_cold_idle_s: 0.120        # 冷/热判定停火阈值 (s)
+fire_cold_abort_lock_s: 0.020  # 仅冷启动中止时的防抖关断锁 (s)
+fire_delay_uniform_s: 0.0      # 仅当确认存在未计入的均匀相位宽度时启用 (s)
+fire_delay_spike_prob: 0.0     # 重尾尖峰概率 [0, 1)
+fire_delay_spike_s: 0.0        # 重尾尖峰附加延迟 (s)
+```

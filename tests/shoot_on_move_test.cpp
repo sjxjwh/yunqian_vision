@@ -432,6 +432,144 @@ int main()
     }
   }
 
+  // Test 9: 二维正态 + 秩一均匀分布 + 伯努利重尾尖峰 精确剪切降维验证
+  {
+    namespace dp = auto_aim::delay_prob;
+    bool ok = true;
+
+    // 9.1 退化为独立二维高斯乘积
+    {
+      dp::RectProblem rp{0.01, -0.005, 0.02, 0.015, 0.0, 0.0, 0.0, 0.0675, 0.0625};
+      const double p_shear = dp::probability_shear(rp);
+      const double p_ref =
+        dp::uniform_gaussian_interval(-rp.h_y, rp.h_y, rp.mu_y, rp.sigma_y, 0.0) *
+        dp::uniform_gaussian_interval(-rp.h_z, rp.h_z, rp.mu_z, rp.sigma_z, 0.0);
+      ok &= (std::abs(p_shear - p_ref) < 1e-12);
+    }
+
+    // 9.2 大位移反例：h/D = 0.1 且 sigma_y 极小 -> 精确值 0.1000（矩匹配会高估到 ~0.1375）
+    {
+      dp::RectProblem rp{0.0, 0.0, 1e-4, 0.01, 0.0, 0.10, 0.0, 0.01, 1.0};
+      const double p = dp::probability_shear(rp);
+      ok &= (std::abs(p - 0.1000) < 1e-3);
+    }
+
+    // 9.3 非零相关系数 rho=0.7 中心小矩形 -> 与独立因子比值逼近 1/sqrt(1-rho^2)
+    {
+      dp::RectProblem rp_corr{0.0, 0.0, 0.05, 0.05, 0.7, 0.0, 0.0, 0.002, 0.002};
+      dp::RectProblem rp_ind = rp_corr;
+      rp_ind.rho = 0.0;
+      const double ratio = dp::probability_shear(rp_ind) / dp::probability_shear(rp_corr);
+      const double exp_ratio = std::sqrt(1.0 - 0.7 * 0.7);
+      ok &= (std::abs(ratio - exp_ratio) < 5e-3);
+    }
+
+    // 9.4 伯努利尖峰混合精确凸组合
+    {
+      dp::RectProblem rp{0.0, 0.0, 0.02, 0.02, 0.3, 0.02, 0.01, 0.05, 0.05};
+      dp::RectProblem rp_s = rp;
+      rp_s.mu_y += 0.06;
+      rp_s.mu_z += 0.03;
+      const double p0 = dp::probability_shear(rp);
+      const double p1 = dp::probability_shear(rp_s);
+      const double pm = dp::probability_shear_with_spike(rp, 0.25, 0.06, 0.03);
+      ok &= (std::abs(pm - (0.75 * p0 + 0.25 * p1)) < 1e-12);
+    }
+
+    // 9.5 符号反转不变性 d -> -d
+    {
+      dp::RectProblem rp1{0.01, -0.01, 0.02, 0.015, 0.4, 0.04, 0.02, 0.06, 0.05};
+      dp::RectProblem rp2 = rp1;
+      rp2.d_y = -rp2.d_y;
+      rp2.d_z = -rp2.d_z;
+      ok &= (std::abs(dp::probability_shear(rp1) - dp::probability_shear(rp2)) < 1e-9);
+    }
+
+    std::printf("[Test 9] 精确剪切降维 + 伯努利尖峰混合概率: %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) {
+      std::cerr << "[FAIL] Test 9 delay_prob shear reduction check failed\n";
+      failures++;
+    }
+  }
+
+  // Test 10: 间歇冷热交替工况基准（30 周期，每周期 = 冷启动槽 50ms -> 短间隔 60ms -> 热启动槽 50ms -> 长间隔 200ms）
+  {
+    using Sup = auto_aim::FireLatencySupervisor;
+    const std::int64_t ms = 1000;
+    const std::int64_t dt = 10 * ms;
+    const std::int64_t t_cold = 80 * ms;
+    const std::int64_t t_warm = 26 * ms;
+    const std::int64_t t_idle = 120 * ms;
+    const std::int64_t slot_len = 50 * ms;
+    const std::int64_t warm_gap = 60 * ms;  // < 120ms -> 热启动
+    const std::int64_t cold_gap = 200 * ms; // >= 120ms -> 冷启动
+    const int n_cycles = 30;
+    const std::int64_t period = slot_len + warm_gap + slot_len + cold_gap;
+    const std::int64_t total_t = n_cycles * period;
+
+    auto slot_open = [&](std::int64_t t) -> bool {
+      if (t < cold_gap || t >= total_t) return false;
+      const std::int64_t phase = (t - cold_gap) % period;
+      return (phase < slot_len) ||
+             (phase >= slot_len + warm_gap && phase < slot_len + warm_gap + slot_len);
+    };
+
+    auto eval_policy = [&](int mode, std::int64_t & out_hit, std::int64_t & out_miss,
+                           std::int64_t & out_cold_rises, std::int64_t & out_warm_rises,
+                           std::int64_t & out_err) {
+      Sup sup({t_warm, t_cold, t_idle, 20 * ms});
+      sup.reset(1000 * ms, true);
+      std::int64_t last_on_t = -10000 * ms;
+      bool prev_cmd = false;
+      out_hit = 0;
+      out_miss = 0;
+      for (std::int64_t t = 0; t < total_t; t += dt) {
+        const std::int64_t now = 1000 * ms + t;
+        std::int64_t eval_d = (mode == 0) ? t_warm : (mode == 1 ? t_cold : sup.eval_delay_us(now));
+        const bool fire = slot_open(t + eval_d);
+        if (mode == 2) sup.commit_output(now, fire);
+        // 物理执行器：上升沿按真实 idle 决定冷/热延迟，并判定激活瞬间是否仍在有效窗内
+        if (fire && !prev_cmd) {
+          const bool is_cold = (t - last_on_t) >= t_idle;
+          const std::int64_t act_t = t + (is_cold ? t_cold : t_warm);
+          if (slot_open(act_t)) {
+            ++out_hit;
+          } else {
+            ++out_miss;
+          }
+        }
+        if (fire) last_on_t = t;
+        prev_cmd = fire;
+      }
+      out_cold_rises = (mode == 2) ? static_cast<std::int64_t>(sup.audit().cold_rising_edges) : 0;
+      out_warm_rises = (mode == 2) ? static_cast<std::int64_t>(sup.audit().warm_rising_edges) : 0;
+      out_err = (mode == 2)
+                  ? static_cast<std::int64_t>(
+                      sup.audit().remaining_increased + sup.audit().deadline_identity_errors)
+                  : 0;
+    };
+
+    std::int64_t hA = 0, mA = 0, hB = 0, mB = 0, hC = 0, mC = 0, cC = 0, wC = 0, eC = 0;
+    std::int64_t d1 = 0, d2 = 0, d3 = 0;
+    eval_policy(0, hA, mA, d1, d2, d3);
+    eval_policy(1, hB, mB, d1, d2, d3);
+    eval_policy(2, hC, mC, cC, wC, eC);
+
+    const bool ok = (cC == n_cycles && wC == n_cycles && eC == 0 && hC == 2 * n_cycles && mC == 0 &&
+                     mA > 0 && mB > 0);
+    std::printf(
+      "[Test 10] 间歇冷热交替(30冷+30热): A(26ms)=%lld/%lld | B(80ms)=%lld/%lld | "
+      "C(3-state)=%lld/%lld (cold=%lld, warm=%lld, err=%lld) -> %s\n",
+      static_cast<long long>(hA), static_cast<long long>(hA + mA), static_cast<long long>(hB),
+      static_cast<long long>(hB + mB), static_cast<long long>(hC), static_cast<long long>(hC + mC),
+      static_cast<long long>(cC), static_cast<long long>(wC), static_cast<long long>(eC),
+      ok ? "PASS" : "FAIL");
+    if (!ok) {
+      std::cerr << "[FAIL] Test 10 intermittent cold-start benchmark failed\n";
+      failures++;
+    }
+  }
+
   if (failures == 0) {
     std::printf("ALL SHOOT-ON-MOVE & FIRE WINDOW TESTS PASSED!\n");
     return 0;
