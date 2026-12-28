@@ -261,6 +261,10 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_cold_abort_lock_s"]) {
     fire_cold_abort_lock_s_ = std::max(0.0, yaml["fire_cold_abort_lock_s"].as<double>());
   }
+  if (yaml["fire_stop_horizon_s"]) {
+    const double v = yaml["fire_stop_horizon_s"].as<double>();
+    fire_stop_horizon_s_ = (v >= 0.0) ? std::clamp(v, 0.0, 0.2) : -1.0;
+  }
   auto apply_lat_env = [](const char * name, double & dst, double lo, double hi) {
     if (const char * env = std::getenv(name); env && *env) {
       char * end = nullptr;
@@ -272,12 +276,13 @@ Planner::Planner(const std::string & config_path)
   apply_lat_env("PLANNER_FIRE_COLD_LATENCY_S", fire_cold_latency_s_, -1.0, 0.2);
   apply_lat_env("PLANNER_FIRE_COLD_IDLE_S", fire_cold_idle_s_, 0.0, 2.0);
   apply_lat_env("PLANNER_FIRE_COLD_ABORT_LOCK_S", fire_cold_abort_lock_s_, 0.0, 0.5);
+  apply_lat_env("PLANNER_FIRE_STOP_HORIZON_S", fire_stop_horizon_s_, -1.0, 0.2);
   set_fire_cold_latency(fire_cold_latency_s_, fire_cold_idle_s_, fire_cold_abort_lock_s_);
   if (latency_sup_.enabled()) {
     tools::logger()->info(
-      "[Planner] 三态发弹延迟锁存已启用: warm={:.1f}ms, cold={:.1f}ms, idle={:.0f}ms, abort_lock={:.0f}ms",
+      "[Planner] 三态发弹延迟锁存已启用: warm={:.1f}ms, cold={:.1f}ms, idle={:.0f}ms, abort_lock={:.0f}ms, stop_horizon={:.1f}ms",
       fire_latency_s_ * 1000.0, fire_cold_latency_s_ * 1000.0, fire_cold_idle_s_ * 1000.0,
-      fire_cold_abort_lock_s_ * 1000.0);
+      fire_cold_abort_lock_s_ * 1000.0, fire_stop_horizon_s_ * 1000.0);
   }
   if (yaml["disp_q_normal_ratio"]) {
     const double v = yaml["disp_q_normal_ratio"].as<double>();
@@ -1546,6 +1551,47 @@ Plan Planner::plan_impl(
     }
   }
   if (latency_sup_.enabled()) {
+    // 独立出窗关火决策前瞻（H_stop）：仅在 WARM/ON 阶段检查未来 fire_stop_horizon_s_ 是否仍在窗内，
+    // 用于提前切断尾边缘甩弹而不影响入窗冷/热启动锁存。
+    if (plan.fire && fire_stop_horizon_s_ > 0.0 &&
+        latency_sup_.mode() == FireLatencySupervisor::Mode::WARM && latency_sup_.command()) {
+      const double ds = fire_stop_horizon_s_ - eff_fire_latency_s;
+      if (ds > 1e-4) {
+        Target hit_stop = hit_now;
+        hit_stop.predict_mean_only(ds);
+        if (std::abs(ds) > 1e-9) hit_stop.shift_position(-base_disp(ds));
+        const int stop_idx =
+          std::clamp(now_idx + static_cast<int>(std::lround(fire_stop_horizon_s_ / DT)), 0, HORIZON - 1);
+        const double stop_ref_yaw = tools::limit_rad(traj(0, stop_idx) + yaw0);
+        const double stop_ref_pitch = traj(2, stop_idx);
+        const double y_off = yaw_offset_.load(std::memory_order_relaxed);
+        const double p_off = pitch_offset_.load(std::memory_order_relaxed);
+        const double cr = std::cos(active_self_motion_.roll);
+        const double sr = std::sin(active_self_motion_.roll);
+        const double off_y = y_off * cr - p_off * sr;
+        const double off_p = p_off * cr + y_off * sr;
+        double stop_yaw = tools::limit_rad(stop_ref_yaw - off_y);
+        double stop_pitch = stop_ref_pitch + off_p;
+        if (gimbal_yp.has_value()) {
+          const double ext_y = std::clamp(gimbal_vel_filt_[0] * fire_stop_horizon_s_, -0.15, 0.15);
+          const double ext_p = std::clamp(gimbal_vel_filt_[1] * fire_stop_horizon_s_, -0.10, 0.10);
+          const double to_ref_y = tools::limit_rad(stop_ref_yaw - (*gimbal_yp)[0]);
+          const double to_ref_p = stop_ref_pitch - (*gimbal_yp)[1];
+          const double dy = (ext_y * to_ref_y > 0.0)
+                              ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
+                              : 0.0;
+          const double dp = (ext_p * to_ref_p > 0.0)
+                              ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
+                              : 0.0;
+          stop_yaw = tools::limit_rad((*gimbal_yp)[0] + dy - off_y);
+          stop_pitch = (*gimbal_yp)[1] + dp + off_p;
+        }
+        FireDiagnostics stop_diag{};
+        if (!check_ballistic_hit(hit_stop, bullet_speed, fly_time, stop_yaw, stop_pitch, &stop_diag)) {
+          plan.fire = false;
+        }
+      }
+    }
     if (latency_sup_.is_locked_out(plan_now_us)) plan.fire = false;
     latency_sup_.commit_output(plan_now_us, plan.fire, false, true);
   }

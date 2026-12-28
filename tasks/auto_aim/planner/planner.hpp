@@ -278,6 +278,7 @@ private:
   double fire_cold_latency_s_ = -1.0;          // 冷启动首弹延迟 (s)；<0 关闭三态锁存
   double fire_cold_idle_s_ = 0.12;             // 判定冷启动的停火阈值 (s)
   double fire_cold_abort_lock_s_ = 0.02;       // 启动中止后的最小关断驻留 (s)
+  double fire_stop_horizon_s_ = -1.0;          // WARM/ON 出窗关火决策前瞻 (s)；<0 关闭解耦
   FireLatencySupervisor latency_sup_{};        // 三态 COLD/STARTING/WARM 锁存自动机
   double disp_q_normal_ratio_ = 1.0;           // 车体系法向位移过程噪声缩放比 alpha_z ∈ [1e-3, 1.0]
   double select_tb_max_ = 0.015;               // 选板方向偏置最大预见时间 (s)
