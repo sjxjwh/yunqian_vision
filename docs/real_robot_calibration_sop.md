@@ -221,7 +221,7 @@ cmake -B build -DWITH_OPENVINO=OFF && cmake --build build -j
 
 ## 附录 B：发弹延迟抖动与冷热双态拨盘辨识步骤
 
-> 配套代码：`io/sim/sim_delay_model.hpp`、`tasks/auto_aim/planner/fire_latency_supervisor.hpp`、`tasks/auto_aim/planner/delay_rect_prob.hpp`（全部默认关闭，辨识后按实测回填）。
+> 配套代码：`io/sim/sim_delay_model.hpp`、`tasks/auto_aim/planner/fire_latency_supervisor.hpp`、`tasks/auto_aim/planner/delay_rect_prob.hpp`（`use_correlated_fire_prob` 默认开启；均匀相位/重尾尖峰默认关闭）、`tasks/auto_aim/planner/fire_dp_scheduler.hpp`（`fire_dp_horizon_steps` 默认 `0` 关闭，待实测校准后开启）。
 
 ### 1. 必采字段（保存到仓库外或 `records/`，勿随清理丢失）
 至少记录 **100+ 次** 触发样本（**上升沿 `0→1` 前**必须先记录 `pre_idle_ms`，再清零）：

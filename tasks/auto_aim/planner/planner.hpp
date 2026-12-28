@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "tasks/auto_aim/planner/delay_rect_prob.hpp"
+#include "tasks/auto_aim/planner/fire_dp_scheduler.hpp"
 #include "tasks/auto_aim/planner/fire_latency_supervisor.hpp"
 #include "tasks/auto_aim/planner/fire_mlp.hpp"
 #include "tasks/auto_aim/target.hpp"
@@ -52,6 +53,9 @@ struct FireDiagnostics
   double pred_fire_yaw_world = 0.0; // 计算 hit_y_norm 使用的世界系发射 yaw (rad)
   bool geo_ok = false;          // 三轴诊断：纯几何可达（不看协方差/概率门控）
   bool conf_ok = false;         // 三轴诊断：条件概率门控通过
+  double rho_yz = 0.0;          // 投影平面局部误差相关系数 rho ∈ [-1, 1]
+  double shadow_price = 0.0;    // 解耦后的资源影子价格 lambda
+  double dp_advantage = 0.0;    // 滚动 DP 动作优势 A_0 = Q_act - Q_wait
 };
 
 // 2027 规则动态火控阈值偏置枚举（见 AGENTS.md §8.5）：
@@ -246,6 +250,31 @@ public:
       std::clamp(min_hz, 1.0, max_fire_rate_hz_.load(std::memory_order_relaxed)),
       std::memory_order_relaxed);
   }
+  void set_use_correlated_fire_prob(bool enable)
+  {
+    use_correlated_fire_prob_.store(enable, std::memory_order_relaxed);
+  }
+  bool use_correlated_fire_prob() const
+  {
+    return use_correlated_fire_prob_.load(std::memory_order_relaxed);
+  }
+  void set_fire_dp_config(
+    int horizon_steps, double lambda = -1.0, double cooldown_s = -1.0,
+    double survival_per_step = 1.0, double switch_on_cost = 0.0, double switch_off_cost = 0.0)
+  {
+    fire_dp_horizon_steps_.store(
+      std::clamp(horizon_steps, 0, static_cast<int>(fire_dp::kMaxHorizon)),
+      std::memory_order_relaxed);
+    fire_dp_lambda_.store(
+      (lambda >= 0.0) ? std::clamp(lambda, 0.0, 1.0) : -1.0, std::memory_order_relaxed);
+    fire_dp_cooldown_s_.store(
+      (cooldown_s > 0.0) ? std::clamp(cooldown_s, DT, 1.0) : -1.0, std::memory_order_relaxed);
+    fire_dp_survival_.store(
+      std::clamp(survival_per_step, 0.5, 1.0), std::memory_order_relaxed);
+    fire_dp_switch_on_cost_.store(std::max(0.0, switch_on_cost), std::memory_order_relaxed);
+    fire_dp_switch_off_cost_.store(std::max(0.0, switch_off_cost), std::memory_order_relaxed);
+  }
+  double fire_shadow_price(double dist_m, bool is_outpost = false) const;
   double effective_fire_thresh(double dist_m, bool is_outpost = false) const;
   float recommend_fire_rate_hz(
     double p_hit, double eff_thresh, bool plate_switched, bool is_outpost = false) const;
@@ -262,6 +291,13 @@ private:
   double fire_prob_dist_near_ = 2.0;                   // 近距爆发距离拐点 (m)
   double fire_prob_dist_far_ = 4.5;                    // 远距 Peek 距离拐点 (m)
   std::atomic<bool> use_fire_mlp_{false};          // 启用 Layer 3 残差 MLP 修正 P_phys
+  std::atomic<bool> use_correlated_fire_prob_{true}; // 默认启用相关系数 rho 精确矩形概率积分
+  std::atomic<int> fire_dp_horizon_steps_{0};      // >0 启用 O(K) 有限时域滚动 DP 触发调度
+  std::atomic<double> fire_dp_lambda_{-1.0};       // 显式资源影子价格 lambda（<0 回退 effective_fire_thresh）
+  std::atomic<double> fire_dp_cooldown_s_{-1.0};   // DP 冷却周期 T_c（<0 回退 1/max_fire_rate_hz）
+  std::atomic<double> fire_dp_survival_{1.0};      // DP 单步机会留存率 gamma ∈ (0.5, 1.0]
+  std::atomic<double> fire_dp_switch_on_cost_{0.0};  // DP 价值滞回 OFF->ON 切换成本
+  std::atomic<double> fire_dp_switch_off_cost_{0.0}; // DP 价值滞回 ON->OFF 切换成本
   std::atomic<int> fire_tactical_mode_{static_cast<int>(FireTacticalMode::Normal)};
   std::atomic<int> level_phase_{static_cast<int>(LevelPhase::Unknown)};
   std::atomic<int> armor_zone_{static_cast<int>(ArmorZone::Default)};

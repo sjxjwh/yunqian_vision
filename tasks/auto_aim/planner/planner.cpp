@@ -226,6 +226,36 @@ Planner::Planner(const std::string & config_path)
   if (yaml["use_fire_mlp"]) {
     use_fire_mlp_.store(yaml["use_fire_mlp"].as<bool>(), std::memory_order_relaxed);
   }
+  if (yaml["use_correlated_fire_prob"]) {
+    use_correlated_fire_prob_.store(
+      yaml["use_correlated_fire_prob"].as<bool>(), std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_horizon_steps"]) {
+    fire_dp_horizon_steps_.store(
+      std::clamp(yaml["fire_dp_horizon_steps"].as<int>(), 0, static_cast<int>(fire_dp::kMaxHorizon)),
+      std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_lambda"]) {
+    const double v = yaml["fire_dp_lambda"].as<double>();
+    fire_dp_lambda_.store((v >= 0.0) ? std::clamp(v, 0.0, 1.0) : -1.0, std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_cooldown_s"]) {
+    const double v = yaml["fire_dp_cooldown_s"].as<double>();
+    fire_dp_cooldown_s_.store(
+      (v > 0.0) ? std::clamp(v, DT, 1.0) : -1.0, std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_survival"]) {
+    fire_dp_survival_.store(
+      std::clamp(yaml["fire_dp_survival"].as<double>(), 0.5, 1.0), std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_switch_on_cost"]) {
+    fire_dp_switch_on_cost_.store(
+      std::max(0.0, yaml["fire_dp_switch_on_cost"].as<double>()), std::memory_order_relaxed);
+  }
+  if (yaml["fire_dp_switch_off_cost"]) {
+    fire_dp_switch_off_cost_.store(
+      std::max(0.0, yaml["fire_dp_switch_off_cost"].as<double>()), std::memory_order_relaxed);
+  }
   if (yaml["gun_sigma_yaw_deg"]) {
     gun_sigma_yaw_rad_.store(
       std::clamp(yaml["gun_sigma_yaw_deg"].as<double>(), 0.0, 5.0) * M_PI / 180.0,
@@ -407,6 +437,25 @@ Planner::Planner(const std::string & config_path)
       }
     },
     "max_fire_rate_hz", 1.0);
+}
+
+double Planner::fire_shadow_price(double dist_m, bool is_outpost) const
+{
+  const double explicit_lambda = fire_dp_lambda_.load(std::memory_order_relaxed);
+  if (explicit_lambda >= 0.0) {
+    const auto mode =
+      static_cast<FireTacticalMode>(fire_tactical_mode_.load(std::memory_order_relaxed));
+    const double heat = heat_ratio_.load(std::memory_order_relaxed);
+    double lam = explicit_lambda;
+    if (mode == FireTacticalMode::Burst) {
+      lam *= 0.65;
+    } else if (heat > 0.70) {
+      const double bump = is_outpost ? 0.15 : 0.08;
+      lam += bump * std::clamp((heat - 0.70) / 0.30, 0.0, 1.0);
+    }
+    return std::clamp(lam, 0.0, 0.98);
+  }
+  return effective_fire_thresh(dist_m, is_outpost);
 }
 
 double Planner::effective_fire_thresh(double dist_m, bool is_outpost) const
@@ -616,7 +665,7 @@ bool Planner::check_ballistic_hit(
   int near_plate_id = -1;
   double near_y_norm = 0.0, near_z_norm = 0.0, near_cos_inc = 0.0, near_dist = 0.0;
   double best_p_phys = 0.0;
-  double best_sig_y = SIGMA_MIN, best_sig_y_ekf = 0.0, best_sig_z = SIGMA_MIN;
+  double best_sig_y = SIGMA_MIN, best_sig_y_ekf = 0.0, best_sig_z = SIGMA_MIN, best_rho = 0.0;
   bool margin_hit = false;
   int margin_plate_id = -1;
   double margin_y_norm = 0.0, margin_z_norm = 0.0, margin_cos_inc = 0.0, margin_dist = 0.0;
@@ -805,14 +854,27 @@ bool Planner::check_ballistic_hit(
         Sigma_loc.noalias() += (sig_pb * sig_pb) * (A_xy * A_xy.transpose());
       }
 
-      const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(0, 0)));
-      const double sig_z = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, Sigma_loc(1, 1)));
+      const double var_y =
+        std::isfinite(Sigma_loc(0, 0)) ? std::max(0.0, Sigma_loc(0, 0)) : 0.0;
+      const double var_z =
+        std::isfinite(Sigma_loc(1, 1)) ? std::max(0.0, Sigma_loc(1, 1)) : 0.0;
+      const double sig_y = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, var_y));
+      const double sig_z = std::sqrt(std::max(SIGMA_MIN * SIGMA_MIN, var_z));
+      const double raw_cov = std::isfinite(Sigma_loc(0, 1)) ? Sigma_loc(0, 1) : 0.0;
+      const double max_cov = std::sqrt(var_y * var_z);
+      const double cov_tol = 1e-12 * std::max(1.0, var_y * var_z);
+      // 仅容许浮点舍入引起的微小越界；显著非 PSD 时置零协方差避免掩盖上游异常
+      const double cov_safe =
+        (std::abs(raw_cov) <= max_cov + cov_tol) ? std::clamp(raw_cov, -max_cov, max_cov) : 0.0;
+      const double rho = std::clamp(cov_safe / (sig_y * sig_z), -1.0, 1.0);
+      const bool use_corr = use_correlated_fire_prob_.load(std::memory_order_relaxed);
+      const bool has_non_gauss =
+        (fire_delay_uniform_s_ > 0.0) ||
+        (fire_delay_spike_prob_ > 0.0 && fire_delay_spike_s_ > 0.0);
       double p_plate = 0.0;
-      if (fire_delay_uniform_s_ > 0.0 ||
-          (fire_delay_spike_prob_ > 0.0 && fire_delay_spike_s_ > 0.0)) {
-        // 精确剪切降维：保留 Sigma_loc 相关系数 rho，精确计算均匀相位 + 伯努利重尾尖峰混合概率
+      if (use_corr || has_non_gauss) {
+        // 精确剪切降维：保留 Sigma_loc 相关系数 rho，统一处理相关高斯 / 均匀相位 / 伯努利重尾尖峰
         const double half_tu = 0.5 * fire_delay_uniform_s_;
-        const double rho = std::clamp(Sigma_loc(0, 1) / (sig_y * sig_z), -0.999999, 0.999999);
         // 与均值为 0 的对称展开对齐：hit 已经按期望延迟预测，均匀分量取 U(-T_u/2, T_u/2)
         delay_prob::RectProblem rp{
           hit.y(), hit.z(), sig_y, sig_z, rho, half_tu * j_tau.x(), half_tu * j_tau.y(),
@@ -831,6 +893,7 @@ bool Planner::check_ballistic_hit(
         best_sig_y = sig_y;
         best_sig_y_ekf = sig_y_ekf;
         best_sig_z = sig_z;
+        best_rho = rho;
         near_plate_id = static_cast<int>(pi);
         near_y_norm = y_norm;
         near_z_norm = z_norm;
@@ -851,6 +914,7 @@ bool Planner::check_ballistic_hit(
           best_sig_y = sig_y;
           best_sig_y_ekf = sig_y_ekf;
           best_sig_z = sig_z;
+          best_rho = rho;
         }
       }
 
@@ -917,6 +981,8 @@ bool Planner::check_ballistic_hit(
       out_diag->sigma_y_m = best_sig_y;
       out_diag->sigma_y_ekf_m = best_sig_y_ekf;
       out_diag->sigma_z_m = best_sig_z;
+      out_diag->rho_yz = best_rho;
+      out_diag->shadow_price = fire_shadow_price(near_dist, is_outpost);
     }
     const bool in_plate_geo =
       has_near_hit && (near_cos_inc >= cos_max_inc) &&
@@ -1542,6 +1608,71 @@ Plan Planner::plan_impl(
     const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
     if (use_prob) {
       plan.fire = ballistic_ok;
+      const int dp_steps = fire_dp_horizon_steps_.load(std::memory_order_relaxed);
+      if (dp_steps > 1 && plan.control) {
+        const bool is_outpost = (hit_now.name == ArmorName::outpost);
+        const bool saved_last_fire = last_prob_fire_;
+        const int saved_hold_cnt = fire_hold_cnt_;
+        const std::size_t K =
+          std::min(static_cast<std::size_t>(dp_steps), fire_dp::kMaxHorizon);
+        std::array<double, fire_dp::kMaxHorizon> p_seq{};
+        p_seq[0] = (plan.diag.valid && plan.diag.geo_ok) ? plan.diag.p_hit : 0.0;
+
+        const double y_off = yaw_offset_.load(std::memory_order_relaxed);
+        const double p_off = pitch_offset_.load(std::memory_order_relaxed);
+        const double cr = std::cos(active_self_motion_.roll);
+        const double sr = std::sin(active_self_motion_.roll);
+        const double off_y = y_off * cr - p_off * sr;
+        const double off_p = p_off * cr + y_off * sr;
+        Target hit_k = hit_now;
+        for (std::size_t k = 1; k < K; ++k) {
+          hit_k.predict_mean_only(DT);
+          const int f_idx = std::min(now_idx + static_cast<int>(k), HORIZON - 1);
+          const double ref_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
+          const double ref_pitch = traj(2, f_idx);
+          double f_yaw = ref_yaw - off_y;
+          double f_pitch = ref_pitch + off_p;
+          if (gimbal_yp.has_value()) {
+            const double t_ahead = eff_fire_latency_s + static_cast<double>(k) * DT;
+            const double ext_y = std::clamp(gimbal_vel_filt_[0] * t_ahead, -0.35, 0.35);
+            const double ext_p = std::clamp(gimbal_vel_filt_[1] * t_ahead, -0.20, 0.20);
+            const double to_ref_y = tools::limit_rad(ref_yaw - (*gimbal_yp)[0]);
+            const double to_ref_p = ref_pitch - (*gimbal_yp)[1];
+            const double use_dy =
+              (ext_y * to_ref_y > 0.0)
+                ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
+                : 0.0;
+            const double use_dp =
+              (ext_p * to_ref_p > 0.0)
+                ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
+                : 0.0;
+            f_yaw = tools::limit_rad((*gimbal_yp)[0] + use_dy - off_y);
+            f_pitch = (*gimbal_yp)[1] + use_dp + off_p;
+          }
+          FireDiagnostics tmp_diag{};
+          check_ballistic_hit(hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag);
+          p_seq[k] = (tmp_diag.valid && tmp_diag.geo_ok) ? tmp_diag.p_hit : 0.0;
+        }
+        last_prob_fire_ = saved_last_fire;
+        fire_hold_cnt_ = saved_hold_cnt;
+
+        const double max_hz = std::max(1.0, max_fire_rate_hz_.load(std::memory_order_relaxed));
+        const double cfg_cd = fire_dp_cooldown_s_.load(std::memory_order_relaxed);
+        const double eff_cd = (cfg_cd > 0.0) ? cfg_cd : (1.0 / max_hz);
+        fire_dp::ScheduleConfig dp_cfg{};
+        dp_cfg.shadow_price = fire_shadow_price(plan.diag.dist, is_outpost);
+        dp_cfg.cooldown_steps = std::max(1, static_cast<int>(std::ceil(eff_cd / DT - 1e-9)));
+        dp_cfg.survival_per_step = fire_dp_survival_.load(std::memory_order_relaxed);
+        dp_cfg.switch_on_cost = fire_dp_switch_on_cost_.load(std::memory_order_relaxed);
+        dp_cfg.switch_off_cost = fire_dp_switch_off_cost_.load(std::memory_order_relaxed);
+        dp_cfg.currently_active = saved_last_fire;
+
+        const auto dp_res = fire_dp::solve_rolling_dp(p_seq.data(), K, dp_cfg);
+        plan.diag.shadow_price = dp_cfg.shadow_price;
+        plan.diag.dp_advantage = dp_res.advantage;
+        plan.fire = (plan.diag.valid && plan.diag.geo_ok) && dp_res.fire_now;
+        last_prob_fire_ = plan.fire;
+      }
     } else {
       const bool is_outpost = (hit_now.name == ArmorName::outpost);
       const double cos_max_inc =
