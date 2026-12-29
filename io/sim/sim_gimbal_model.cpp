@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -65,6 +66,9 @@ SimGimbalAxisParams parse_axis(const YAML::Node & node, SimGimbalAxisParams def)
   }
   if (node["leso_max_comp_nm"]) def.leso_max_comp_nm = node["leso_max_comp_nm"].as<double>();
   if (node["enable_50hz_notch"]) def.enable_50hz_notch = node["enable_50hz_notch"].as<bool>();
+  if (node["friction_ff_scale"]) def.friction_ff_scale = node["friction_ff_scale"].as<double>();
+  if (node["inertia_real_scale"]) def.inertia_real_scale = node["inertia_real_scale"].as<double>();
+  if (node["bias_torque_nm"]) def.bias_torque_nm = node["bias_torque_nm"].as<double>();
   return def;
 }
 
@@ -169,6 +173,29 @@ SimGimbalModel SimGimbalModel::from_yaml(const std::string & config_path)
 
   cfg.yaw = parse_axis(node["yaw"], yaw_def);
   cfg.pitch = parse_axis(node["pitch"], pitch_def);
+
+  auto apply_env_double = [](const char * name, double & y, double & p) {
+    if (const char * val = std::getenv(name); val && *val) {
+      char * end = nullptr;
+      const double v = std::strtod(val, &end);
+      if (end != val && std::isfinite(v)) {
+        y = v;
+        p = v;
+      }
+    }
+  };
+  apply_env_double(
+    "SIM_GIMBAL_FRIC_FF_SCALE", cfg.yaw.friction_ff_scale, cfg.pitch.friction_ff_scale);
+  apply_env_double(
+    "SIM_GIMBAL_INERTIA_SCALE", cfg.yaw.inertia_real_scale, cfg.pitch.inertia_real_scale);
+  apply_env_double("SIM_GIMBAL_BIAS_NM", cfg.yaw.bias_torque_nm, cfg.pitch.bias_torque_nm);
+  if (
+    cfg.yaw.friction_ff_scale != 1.0 || cfg.yaw.inertia_real_scale != 1.0 ||
+    cfg.yaw.bias_torque_nm != 0.0) {
+    tools::logger()->info(
+      "[SimGimbalModel] 已启用 Real2Sim 失配/扰动: fric_ff_scale={:.2f}, inertia_scale={:.2f}, bias_nm={:.3f}",
+      cfg.yaw.friction_ff_scale, cfg.yaw.inertia_real_scale, cfg.yaw.bias_torque_nm);
+  }
   return SimGimbalModel(cfg);
 }
 
@@ -192,7 +219,7 @@ void SimGimbalModel::step_axis(
   AxisState & st, const SimGimbalAxisParams & p, double ref_pos, double ref_vel, double ref_acc,
   double dt_ctrl, bool wrap_pos, double pos_min, double pos_max, double base_omega)
 {
-  const double J_real = std::max(1e-6, p.inertia_kgm2);
+  const double J_real = std::max(1e-6, p.inertia_kgm2 * std::max(0.1, p.inertia_real_scale));
   const double J_ctrl = std::max(1e-6, p.ctrl_inertia_kgm2);
   const double b0 = 1.0 / J_ctrl;
 
@@ -258,8 +285,8 @@ void SimGimbalModel::step_axis(
     st.ny1 = lqr_filtered;
   }
 
-  // 7. 轨迹速度库仑+粘性摩擦前馈（相对机械角速度）
-  const double fric_ff = friction_torque(v_ref - base_omega, p);
+  // 7. 轨迹速度库仑+粘性摩擦前馈（相对机械角速度，可按 friction_ff_scale 模拟前馈失配）
+  const double fric_ff = p.friction_ff_scale * friction_torque(v_ref - base_omega, p);
   const double tau_cmd = std::clamp(lqr_filtered + fric_ff, -p.torque_limit_nm, p.torque_limit_nm);
 
   // 8. 刚体 + 6 ms 内部力矩环滞后 + 电机包络子步积分（4 子步 -> 2 kHz 物理积分）
@@ -286,7 +313,7 @@ void SimGimbalModel::step_axis(
       st.actual_torque = tau_target;
     }
     const double tau_fric_real = friction_torque(omega_m, p);
-    const double acc = (st.actual_torque - tau_fric_real) / J_real;
+    const double acc = (st.actual_torque - tau_fric_real + p.bias_torque_nm) / J_real;
     st.vel += acc * h;
     st.pos += st.vel * h;
     if (wrap_pos) {

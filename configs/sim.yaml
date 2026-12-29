@@ -95,11 +95,10 @@ auto_fire: true
 #####-----planner参数-----#####
 use_planner: true
 muzzle_z_offset: 0.097 # m，仿真炮口相对云台原点的高度差
-# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：daedalus 仿真 .sim/run/config.toml 开启
-# [projectile.aerodynamics]（rho=1.225, Cd=0.22516, d=0.017, m=0.0032）-> k1=0.0098，
-# 物理二次阻力 F=-k*|v|*v，与视觉 Trajectory3D 同构；实车 17mm 弹丸 Cd=0.47 对应 0.02043。
-# 之前误填 0.0：AimCorrector 虚拟弹丸按无阻力飞，8m 落点偏差约 26mm/0.19°，闭环被模型系统误差污染。
-air_k: 0.0098
+# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：daedalus 仿真 .sim/run/config.toml 已对齐实车 17mm 弹丸
+# [projectile.aerodynamics]（rho=1.225, Cd=0.47, d=0.017, m=0.0032）-> k1=0.02043，
+# 与 configs/standard3.yaml 一致；物理二次阻力 F=-k*|v|*v，与视觉 Trajectory3D 同构。
+air_k: 0.02043
 fire_thresh: 0.005
 shoot_offset: 2
 fire_margin: 0.85
@@ -161,8 +160,8 @@ gimbal_pitch_zeta: 1.121
 
 #####-----仿真相机-----#####
 # 仿真默认 1440x1080、垂直视场角 45°，由 compute_camera_intrinsics 算出。
-# 与 .sim/run/config.toml 中 [projectile].speed = 25.0 对齐。
-bullet_speed: 25
+# 与 .sim/run/config.toml 中 [projectile].speed = 23.0 对齐（预留 2 m/s 防超速余量）。
+bullet_speed: 23.0
 
 # 仿真云台与 IMU 体轴重合，单位阵即可。
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
@@ -175,10 +174,10 @@ R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 # 缺省 [1,0,0,0] 表示不修正，实机走 cboard，不读取这一项。
 pose_correction: [0.976296, 0, 0.216440, 0]
 
-# 内参：已切换为三号步兵无损 PNG 标定值（配合下方 sim_camera_model.enabled: true 使用）；
+# 内参：已切换为三号步兵 2026-12-26 无损标定值（对齐 configs/standard3.yaml，配合 sim_camera_model.enabled: true 使用）；
 # 仿真原始针孔内参 [1304.673, 0, 720, 0, 1304.673, 540, 0, 0, 1] 保存在 sim_camera_model.sim_camera_matrix。
-camera_matrix: [1809.070395, 0.0, 710.860123, 0.0, 1806.340519, 533.309165, 0.0, 0.0, 1.0]
-distort_coeffs: [-0.05226311, -0.06683318, -0.00312159, 0.00145638, 0.0]
+camera_matrix: [1842.970060, 0.0, 667.992169, 0.0, 1841.196709, 545.179238, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.05070821, -0.00278745, -0.00162322, -0.00261598, 0.0]
 
 # 云台修正后，这里要填“相机光学系 -> 真云台系”的旋转，不再是仿真 tf 里的
 # camera_link。仿真相机相对真云台是 Rx(+25°)（炮口 Rx(-65°) 再叠 90° 相机朝向），
@@ -212,16 +211,16 @@ sim_camera_model:
   enable_geometry: true
   # 仿真器原始针孔内参（1440x1080, fov_y=45°）
   sim_camera_matrix: [1304.673, 0, 720, 0, 1304.673, 540, 0, 0, 1]
-  # 复现目标（三号步兵无损 PNG 6 姿态 ChArUco 标定真值，CALIB_FIX_K3 RMSE=0.647 px）；
+  # 复现目标（三号步兵 2026-12-26 自动摆姿静止标定板无损标定真值，CALIB_FIX_K3 RMSE=0.4856 px，对齐 configs/standard3.yaml）；
   # 省略时默认取顶层 camera_matrix / distort_coeffs
-  true_camera_matrix: [1809.070395, 0.0, 710.860123, 0.0, 1806.340519, 533.309165, 0.0, 0.0, 1.0]
-  true_distort_coeffs: [-0.05226311, -0.06683318, -0.00312159, 0.00145638, 0.0]
+  true_camera_matrix: [1842.970060, 0.0, 667.992169, 0.0, 1841.196709, 545.179238, 0.0, 0.0, 1.0]
+  true_distort_coeffs: [-0.05070821, -0.00278745, -0.00162322, -0.00261598, 0.0]
   # 安装旋转扰动 [roll, pitch, yaw] (deg)，用于模拟手眼旋转外参误差
   R_perturb_deg: [0.0, 0.0, 0.0]
 
   # 光学与传感器退化（由 tools/eval_sim_camera_charuco.py 对照三号步兵无损实拍拟合）
   enable_motion_blur: true
-  exposure_ms: 4.0            # 对齐三号步兵 exposure_ms
+  exposure_ms: 3.0            # 对齐三号步兵 2026-12-26 exposure_ms
   max_motion_blur_px: 35.0
   gaussian_blur_sigma: 1.30   # 2m 作战距离实测镜头 MTF 模糊 (px)
   vignette_strength: 0.12     # 四角暗角衰减比例 [0, 1)
@@ -232,7 +231,7 @@ sim_camera_model:
   shot_noise_k: 0.0343        # 实测散粒噪声系数（Var = read^2 + shot_k * I）
 
   # 时序与帧率
-  target_fps: 100.0           # 对齐三号步兵 100 FPS（配合 preview=false 高帧率仿真 + 绝对周期网格稳锁 100.0 Hz）
+  target_fps: 150.0           # 对齐三号步兵 2026-12-26 frame_rate=150（若本机渲染吃不满则回退 100.0）
   timestamp_offset_ms: -2.0   # 曝光中点偏移 (ms)
   timestamp_jitter_ms: 0.4    # 时间戳随机抖动标准差 (ms)
   seed: 0                     # 0=随机，非 0=可复现

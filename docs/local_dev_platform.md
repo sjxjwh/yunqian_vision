@@ -160,6 +160,7 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 | `DAEDALUS_ENEMY_PLATFORM_SIZE` | 平台边长（m） | `1.4` |
 | `DAEDALUS_BULLET_DUMP=路径` | 逐帧导出弹丸世界坐标（ROS 系）与物理时钟：`frame_seq,实体,x,y,z,timestamp_ns,fixed_elapsed`；daedalus 日志同时写 `[BulletSpawn] id fixed_elapsed wall_ns`。与 `AIM_CORR_DUMP` 的 `frame_seq` 对齐可做弹丸真值对比 | 关 |
 | `DAEDALUS_ENEMY_STRAFE_AMP` / `_HZ` | 无人值守测试时让敌方车按正弦横向往复平移（`amp` 范围 `0~1`，`hz` 默认 `0.4`），可与 `DAEDALUS_AUTO_SPIN=1` 叠加 | `0.0`（关） |
+| `DAEDALUS_SPREAD_DEG` / `DAEDALUS_SPEED_JITTER` / `DAEDALUS_SPREAD_SEED` | 弹丸单轴高斯散布（度）、初速高斯抖动（m/s）与可选固定种子（用于 Real2Sim 发射压测） | `0.0`（关） |
 
 视觉侧（`sim_standard`）的诊断与推流开关：
 - `PLATFORM_DBG=高度,边长,距离`：第 300 帧把平台顶面角点经 `solver.world2pixel` 投影，存 `/tmp/opencode/plat_dbg.png`，用来单独检验相机外参/内参（与弹丸无关）。
@@ -176,6 +177,7 @@ make -C build detector_video_test auto_aim_test -j$(nproc)
 | `AIM_CORR_CROPS=目录` | 存前 60 张配对弹丸的 24 px 放大裁剪图（洋红 `+` 检测、黄 `×` 虚拟投影），仅 `range>2 m` 的样本，默认关闭 | 关 |
 | `WEB_VIEWER_JPEG_THREADS` | 网页相机画面 JPEG 编码线程数（1~8）。1440×1080 单帧约 18 ms，单线程只有约 34 FPS；4 线程约 87~96 FPS。实机算力紧张时可降到 2 | `4` |
 | `WEB_VIEWER_JPEG_WIDTH` | 推流前把图缩到该宽度（0 不缩）。叠加层坐标仍按原图，前端用状态里的 `img_w/img_h` 还原。只影响网页，不影响视觉主循环输入 | `720` |
+| `SIM_GIMBAL_FRIC_FF_SCALE` / `SIM_GIMBAL_INERTIA_SCALE` / `SIM_GIMBAL_BIAS_NM` | 覆盖 `SimGimbalModel` 的摩擦前馈缩放、真实惯量缩放与常值扰动力矩（Nm），用于模拟云台前馈/动力学失配 | `1.0` / `1.0` / `0.0` |
 
 推荐的无人值守启动命令：
 

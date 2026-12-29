@@ -63,13 +63,71 @@ pub fn projectile_launch(
     cooldown.reset();
 
     stats.increase_launch();
-    let direction = (gimbal.0.rotation() * launch_offset.rotation)
+    let base_direction = (gimbal.0.rotation() * launch_offset.rotation)
         .mul_vec3(Vec3::Y)
         .normalize_or_zero();
-    if direction == Vec3::ZERO {
+    if base_direction == Vec3::ZERO {
         return;
     }
-    let vel = infantry.1.0 + direction * config.projectile.speed;
+
+    // Optional Real2Sim dispersion & muzzle speed jitter (zero-regression defaults: 0.0)
+    let (direction, speed) = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static RNG_STATE: AtomicU64 = AtomicU64::new(0);
+        let spread_deg = std::env::var("DAEDALUS_SPREAD_DEG")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let speed_jitter = std::env::var("DAEDALUS_SPEED_JITTER")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+
+        if spread_deg > 0.0 || speed_jitter > 0.0 {
+            let mut next_u01 = || -> f32 {
+                let mut s = RNG_STATE.load(Ordering::Relaxed);
+                if s == 0 {
+                    s = std::env::var("DAEDALUS_SPREAD_SEED")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|v| *v != 0)
+                        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                }
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                RNG_STATE.store(s, Ordering::Relaxed);
+                let out = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                ((out >> 40) as f32 + 1.0) / ((1u32 << 24) as f32 + 2.0)
+            };
+            let mut gauss = || -> f32 {
+                let u1 = next_u01().max(1e-7);
+                let u2 = next_u01();
+                (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+            };
+            let dir = if spread_deg > 0.0 {
+                let sigma = spread_deg.to_radians();
+                let up_ref = if base_direction.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                let right = base_direction.cross(up_ref).normalize_or_zero();
+                let up = right.cross(base_direction).normalize_or_zero();
+                (base_direction + right * (gauss() * sigma) + up * (gauss() * sigma))
+                    .normalize_or_zero()
+            } else {
+                base_direction
+            };
+            let spd = if speed_jitter > 0.0 {
+                (config.projectile.speed + gauss() * speed_jitter).max(1.0)
+            } else {
+                config.projectile.speed
+            };
+            (dir, spd)
+        } else {
+            (base_direction, config.projectile.speed)
+        }
+    };
+    let vel = infantry.1.0 + direction * speed;
     let bullet = commands.spawn((
         RigidBody::Dynamic,
         Collider::sphere(config.projectile.diameter / 2.0),

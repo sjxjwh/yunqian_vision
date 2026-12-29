@@ -43,6 +43,11 @@ struct SimGimbalAxisParams
   double leso_bandwidth_radps = 18.0;
   double leso_max_comp_nm = 2.0;
   bool enable_50hz_notch = true;      // 对齐 Yaw 50 Hz 扭振陷波器（500 Hz 双线性变换）
+
+  // Real2Sim 失配与扰动注入（默认值零回归）
+  double friction_ff_scale = 1.0;     // 控制器摩擦前馈相对真实摩擦的缩放比例
+  double inertia_real_scale = 1.0;    // 真实转动惯量相对 inertia_kgm2 的缩放（制造与 J_ctrl 的失配）
+  double bias_torque_nm = 0.0;        // 常值扰动力矩（模拟线缆拖曳/偏心重力矩）
 };
 
 struct SimGimbalModelConfig
