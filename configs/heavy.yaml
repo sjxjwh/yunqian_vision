@@ -138,6 +138,8 @@ fire_prob_dist_near: 4.0
 fire_prob_dist_far: 6.0
 outpost_fire_prob_thresh: 0.60
 outpost_max_fire_angle: 60    # degree
+# 在线延迟回环自标定执行器预测残差二阶矩（无魔数校准加固；fire_dp_horizon_steps 待实测冷启动延迟后再启用）
+use_gimbal_pred_var: true
 
 shoot_offset: 0
 fire_thresh: 0.0035
