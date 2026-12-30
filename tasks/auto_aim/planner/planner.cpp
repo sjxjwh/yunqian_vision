@@ -272,6 +272,12 @@ Planner::Planner(const std::string & config_path)
     fire_dp_switch_off_cost_.store(
       std::max(0.0, yaml["fire_dp_switch_off_cost"].as<double>()), std::memory_order_relaxed);
   }
+  if (yaml["fire_dp_p_floor"]) {
+    const double v = yaml["fire_dp_p_floor"].as<double>();
+    fire_dp_p_floor_.store(
+      (std::isfinite(v) && v >= 0.0) ? std::clamp(v, 0.0, 1.0) : -1.0,
+      std::memory_order_relaxed);
+  }
   if (yaml["gun_sigma_yaw_deg"]) {
     gun_sigma_yaw_rad_.store(
       std::clamp(yaml["gun_sigma_yaw_deg"].as<double>(), 0.0, 5.0) * M_PI / 180.0,
