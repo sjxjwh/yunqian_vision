@@ -754,6 +754,131 @@ int run_rollout_audit(const std::string & cfg)
   return 0;
 }
 
+int run_dp_warm_bench(const std::string & cfg)
+{
+  // 诊断冷热混合拨盘 (warm=26ms, cold=79ms, idle=120ms, jitter=10ms, 3m, w=6 rad/s) 下
+  // O(K) 滚动 DP 的保温/滞回参数（switch_off_cost / survival / cooldown / cold_latency_sup）
+  const double bullet_speed = 23.0;
+  const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+  const double dt = 0.01;
+  const int steps = 2000;
+
+  auto eval_cfg = [&](int dp_steps, double shadow_p, double cd_s, double gamma, double c_off,
+                      bool enable_sup) -> EvalStats {
+    auto_aim::Planner planner(cfg);
+    planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+    planner.set_fire_latency(0.026);
+    planner.set_fire_delay_jitter(0.010);
+    if (enable_sup) {
+      planner.set_fire_cold_latency(0.079, 0.120, 0.020);
+    }
+    planner.set_fire_dp_config(dp_steps, shadow_p, cd_s, gamma, 0.0, c_off);
+
+    auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+    gimbal_model.reset(0.0, 0.0, 0ULL);
+
+    io::SimDelayModelConfig dcfg{};
+    dcfg.enabled = true;
+    dcfg.fire_delay_ms = 26.0;
+    dcfg.fire_cold_delay_ms = 79.0;
+    dcfg.fire_cold_idle_ms = 120.0;
+    dcfg.fire_jitter_ms = 10.0;
+    dcfg.seed = 202705;
+    io::SimDelayModel delay_model(dcfg);
+
+    tools::SimMetrics gt_metrics(10.0, planner.air_k());
+    auto_aim::Target gt_target(3.0, 6.0, 0.23, 0.03);
+    gt_target.name = auto_aim::ArmorName::three;
+    gt_target.armor_type = auto_aim::ArmorType::small;
+
+    EvalStats st;
+    for (int k = 0; k < steps; ++k) {
+      const double t_sec = k * dt;
+      const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+      if (k > 0) gt_target.predict(dt, Eigen::Vector3d::Zero());
+      auto_aim::Target est_target = gt_target;
+      auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est_target.ekf());
+      ekf.P.setZero();
+      ekf.P(0, 0) = 0.020 * 0.020;
+      ekf.P(2, 2) = 0.020 * 0.020;
+      ekf.P(4, 4) = 0.010 * 0.010;
+      ekf.P(6, 6) = 0.05 * 0.05;
+      ekf.P(7, 7) = 0.04;
+      ekf.P(8, 8) = 0.008 * 0.008;
+      const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      auto_aim::SelfMotion sm;
+      sm.muzzle_in_gimbal = muzzle_in_gimbal;
+      auto plan = planner.plan(
+        est_target, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
+      gimbal_model.step(
+        plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+      const bool active = (t_sec >= 0.4) && plan.control;
+      const bool raw_fire = active && plan.fire;
+      const bool delayed_fire = delay_model.step_fire(ts_ns, raw_fire);
+      if (active) {
+        st.ctrl_frames++;
+        if (raw_fire) st.fire_frames++;
+      }
+      std::vector<tools::SimArmorPlate> gt_plates;
+      for (const auto & a : gt_target.armor_xyzayp_list()) {
+        tools::SimArmorPlate p;
+        p.center = a.head<3>();
+        p.yaw = a[3];
+        p.ring_roll = a[4];
+        p.ring_pitch = a[5];
+        p.mount_pitch = 15.0 * M_PI / 180.0;
+        p.width = 0.135;
+        p.height = 0.125;
+        gt_plates.push_back(p);
+      }
+      const Eigen::Matrix3d R_g2w =
+        (Eigen::AngleAxisd(cur_yp[0], Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(cur_yp[1], Eigen::Vector3d::UnitY()))
+          .toRotationMatrix();
+      auto snap = gt_metrics.update(
+        t_sec, Eigen::Vector3d(cur_yp[0], cur_yp[1], 0.0), active, plan.ref_yaw, plan.ref_pitch,
+        delayed_fire, bullet_speed, gt_plates, R_g2w * muzzle_in_gimbal, Eigen::Vector3d::Zero());
+      st.shots = snap.shots;
+      st.hits = snap.hits;
+      st.resolved = snap.resolved;
+    }
+    return st;
+  };
+
+  struct Row
+  {
+    const char * name;
+    int dp;
+    double sp;
+    double cd;
+    double gamma;
+    double c_off;
+    bool sup;
+  };
+  const std::vector<Row> rows = {
+    {"DP=0 (无三态锁存基线)        ", 0, -1.0, -1.0, 1.0, 0.0, false},
+    {"DP=0 + 三态锁存(79/120ms)    ", 0, -1.0, -1.0, 1.0, 0.0, true},
+    {"DP=20 默认(c_off=0)          ", 20, -1.0, -1.0, 1.0, 0.0, false},
+    {"DP=20 c_off=0.05             ", 20, -1.0, -1.0, 1.0, 0.05, false},
+    {"DP=20 c_off=0.15             ", 20, -1.0, -1.0, 1.0, 0.15, false},
+    {"DP=20 c_off=0.30             ", 20, -1.0, -1.0, 1.0, 0.30, false},
+    {"DP=20 c_off=0.50             ", 20, -1.0, -1.0, 1.0, 0.50, false},
+    {"DP=20 c_off=0.30 + 三态锁存  ", 20, -1.0, -1.0, 1.0, 0.30, true},
+    {"DP=20 cd=0.06s + c_off=0.15  ", 20, -1.0, 0.06, 1.0, 0.15, false},
+    {"DP=20 cd=0.06s + 三态锁存    ", 20, -1.0, 0.06, 1.0, 0.15, true},
+    {"DP=20 gamma=0.92 + c_off=0.15", 20, -1.0, -1.0, 0.92, 0.15, false},
+    {"DP=20 sp=0.45 + c_off=0.15   ", 20, 0.45, -1.0, 1.0, 0.15, false},
+  };
+  std::printf("================ 冷热双态拨盘 (26/79ms, idle=120ms, w=6) DP 保温扫参 ================\n");
+  for (const auto & r : rows) {
+    const auto st = eval_cfg(r.dp, r.sp, r.cd, r.gamma, r.c_off, r.sup);
+    std::printf(
+      "  %s : hit=%5.1f%% (%3u/%3u) duty=%5.1f%% h/s=%.2f\n",
+      r.name, st.hit_rate() * 100.0, st.hits, st.resolved, st.fire_duty() * 100.0, st.hits / 19.6);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -770,6 +895,9 @@ int main(int argc, char ** argv)
   }
   if (argc > 1 && std::strcmp(argv[1], "--audit-rollout") == 0) {
     return run_rollout_audit(cfg);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--bench-dp-warm") == 0) {
+    return run_dp_warm_bench(cfg);
   }
 
   const std::vector<Scenario> scenarios = {
