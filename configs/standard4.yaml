@@ -108,6 +108,13 @@ fire_prob_dist_near: 3.5
 fire_prob_dist_far: 5.5
 outpost_fire_prob_thresh: 0.45
 outpost_max_fire_angle: 70
+# 滚动 DP 选峰 + 在线执行器预测残差二阶矩自标定（针对实测 80ms 高延迟优化：12-seed 配对审计 66.4%/5.88 -> 83.7%/6.51，Bias +0.23 -> +0.10）
+# 若实车需要回退静态阈值，将 fire_dp_horizon_steps 改为 0 即可
+fire_dp_horizon_steps: 20
+fire_dp_lambda: 0.0
+fire_dp_p_floor: -1.0
+fire_dp_use_renewal: false
+use_gimbal_pred_var: true
 
 max_yaw_acc: 55.0         # rad/s^2（适度放开高速换板回甩加速度）
 Q_yaw: [2.0e6, 0]
