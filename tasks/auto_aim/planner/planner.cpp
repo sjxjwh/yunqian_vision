@@ -1789,8 +1789,14 @@ Plan Planner::plan_impl(
       }
       if (best_idx >= 0) {
         const auto & e = gimbal_pred_hist_[static_cast<std::size_t>(best_idx)];
-        const double ey = tools::limit_rad((*gimbal_yp)[0] - e.yaw);
-        const double ep = tools::limit_rad((*gimbal_yp)[1] - e.pitch);
+        // 补偿 10ms 采样网格量化差 (dt_err = plan_now_us - target_us)，消除横移/旋转下 4ms 伪残差
+        const double dt_err_s = static_cast<double>(plan_now_us - e.target_us) * 1e-6;
+        const double ref_y =
+          (has_prev_gimbal_ && std::isfinite(gimbal_vel_filt_[0])) ? (e.yaw + gimbal_vel_filt_[0] * dt_err_s) : e.yaw;
+        const double ref_p =
+          (has_prev_gimbal_ && std::isfinite(gimbal_vel_filt_[1])) ? (e.pitch + gimbal_vel_filt_[1] * dt_err_s) : e.pitch;
+        const double ey = tools::limit_rad((*gimbal_yp)[0] - ref_y);
+        const double ep = tools::limit_rad((*gimbal_yp)[1] - ref_p);
         if (std::isfinite(ey) && std::isfinite(ep)) {
           constexpr double kAlpha = 0.04;  // ~0.25s 平滑窗 @100Hz
           constexpr double kMaxVarRad2 = (3.0 * M_PI / 180.0) * (3.0 * M_PI / 180.0);
