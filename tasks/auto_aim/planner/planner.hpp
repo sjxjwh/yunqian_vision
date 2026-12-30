@@ -188,7 +188,14 @@ public:
     gun_sigma_yaw_rad_.store(std::clamp(sy_deg, 0.0, 5.0) * D2R, std::memory_order_relaxed);
     gun_sigma_pitch_rad_.store(std::clamp(sp_deg, 0.0, 5.0) * D2R, std::memory_order_relaxed);
   }
-  void set_fire_delay_jitter(double jitter_s) { fire_delay_jitter_s_ = std::max(0.0, jitter_s); }
+  void set_fire_delay_jitter(double jitter_s)
+  {
+    if (std::isfinite(jitter_s)) fire_delay_jitter_s_ = std::max(0.0, jitter_s);
+  }
+  void set_fire_delay_uniform(double uniform_s)
+  {
+    if (std::isfinite(uniform_s)) fire_delay_uniform_s_ = std::max(0.0, uniform_s);
+  }
   void set_fire_latency(double latency_s)
   {
     fire_latency_s_ = std::clamp(latency_s, 0.0, 0.1);
@@ -380,7 +387,8 @@ private:
   Eigen::Vector3d muzzle_offset_in_world(double yaw, double pitch, double roll) const;
   bool check_ballistic_hit(
     const Target & hit_target, double bullet_speed, double fly_time, double muzzle_yaw,
-    double muzzle_pitch, FireDiagnostics * out_diag = nullptr) const;
+    double muzzle_pitch, FireDiagnostics * out_diag = nullptr,
+    double eff_latency_s = -1.0) const;
   Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
   Eigen::Matrix<double, 2, 1> aim_with_hyst(
     const Target & target, double bullet_speed, int & plate_id_io);

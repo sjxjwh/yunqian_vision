@@ -609,8 +609,10 @@ Eigen::Vector3d Planner::muzzle_offset_in_world(double yaw, double pitch, double
 
 bool Planner::check_ballistic_hit(
   const Target & hit_target, double bullet_speed, double fly_time, double muzzle_yaw,
-  double muzzle_pitch, FireDiagnostics * out_diag) const
+  double muzzle_pitch, FireDiagnostics * out_diag, double eff_latency_s) const
 {
+  const double lat_s =
+    (eff_latency_s >= 0.0 && std::isfinite(eff_latency_s)) ? eff_latency_s : fire_latency_s_;
   const auto plates = hit_target.armor_xyzayp_list();
   if (plates.empty()) return false;
 
@@ -825,7 +827,7 @@ bool Planner::check_ballistic_hit(
       const double base_a_xy = active_self_motion_.acc.head<2>().norm();
       const Eigen::Matrix2d A_xy = A_loc.leftCols<2>();
       if (active_self_motion_.has_cov_va) {
-        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        const double T_b = std::max(0.0, fly_time + lat_s);
         Eigen::Matrix3d cov_disp = Eigen::Matrix3d::Zero();
         if (active_self_motion_.acc_tau_s > 1e-4) {
           const double lam = 1.0 / active_self_motion_.acc_tau_s;
@@ -880,7 +882,7 @@ bool Planner::check_ballistic_hit(
         // Z 方向位移方差与 XZ/YZ 交叉协方差。
         Sigma_loc.noalias() += A_loc * cov_disp * A_loc.transpose();
       } else if (base_v_xy > 0.05 || base_a_xy > 0.20) {
-        const double T_b = std::max(0.0, fly_time + fire_latency_s_);
+        const double T_b = std::max(0.0, fly_time + lat_s);
         const double d_age = std::clamp(active_self_motion_.snapshot_age_s, 0.0, 0.15);
         const double sig_vb = 0.06 * base_v_xy + 0.03;
         const double sig_ab = 0.45 * base_a_xy + 0.60;
@@ -1458,6 +1460,127 @@ Plan Planner::plan_impl(
   const double eff_fire_latency_s =
     latency_sup_.enabled() ? latency_sup_.eval_delay_s(plan_now_us) : fire_latency_s_;
 
+  // 统一分数索引三次 Hermite 轨迹预测器（供主判据、滚动 DP、H_stop 关火前瞻与 time_to_fire_ms 共享）
+  //   mode=0: 旧 LPF 恒速外推 + 固定夹紧
+  //   mode=1: 实测锚定 + 纯 Hermite 相对位移 q_meas + (q_H(tau) - q_H(0))
+  //   mode=2: Hermite 绝对轨迹 + 初始跟踪误差指数衰减 q_H(tau) + exp(-tau / 0.030) * e0（默认，独立姿态 RMSE 降 39%~50%）
+  //   mode=3: 自适应混合（<=30ms 纯相对位移，>=55ms 过渡至 LQI 误差指数衰减）
+  static const int kHermiteLatencyMode = [] {
+    const char * e = std::getenv("PLANNER_HERMITE_LATENCY");
+    if (!e) return 2;
+    if (e[0] == '0' || e[0] == 'f' || e[0] == 'F') return 0;
+    if (e[0] == '1') return 1;
+    if (e[0] == '3') return 3;
+    return 2;
+  }();
+  auto hermite_eval = [&](const auto & x_mat, int k_now, int k_last, double pos_scale,
+                          double vel_scale, double pos_offset, double tau,
+                          bool wrap_angle) -> std::optional<double> {
+    if (!std::isfinite(tau) || tau < 0.0 || x_mat.rows() < 2 || k_now < 0 || k_last < k_now ||
+        k_last >= x_mat.cols()) {
+      return std::nullopt;
+    }
+    const int available = k_last - k_now;
+    double r = tau / DT;
+    if (!std::isfinite(r) || r > static_cast<double>(available) + 1e-6) return std::nullopt;
+    r = std::clamp(r, 0.0, static_cast<double>(available));
+    const double nearest = std::round(r);
+    if (std::abs(r - nearest) <= 1e-9) r = nearest;
+    const int offset = static_cast<int>(std::floor(r));
+    const int k = k_now + offset;
+    const double s = r - static_cast<double>(offset);
+    const double q0_raw = x_mat(0, k) * pos_scale + pos_offset;
+    if (!std::isfinite(q0_raw)) return std::nullopt;
+    const double q0 = wrap_angle ? tools::limit_rad(q0_raw) : q0_raw;
+    if (s <= 0.0 || k >= k_last) return q0;
+    const double q1_raw = x_mat(0, k + 1) * pos_scale + pos_offset;
+    const double w0 = x_mat(1, k) * vel_scale;
+    const double w1 = x_mat(1, k + 1) * vel_scale;
+    if (!(std::isfinite(q1_raw) && std::isfinite(w0) && std::isfinite(w1))) return std::nullopt;
+    const double q1 = wrap_angle ? tools::limit_rad(q1_raw) : q1_raw;
+    const double d = wrap_angle ? tools::limit_rad(q1 - q0) : (q1 - q0);
+    const double s2 = s * s;
+    const double t = 1.0 - s;
+    const double h01 = s2 * (3.0 - 2.0 * s);
+    const double h10 = s * t * t;
+    const double h11 = -s2 * t;
+    const double dq = h01 * d + DT * (h10 * w0 + h11 * w1);
+    const double q_out = q0 + dq;
+    if (!(std::isfinite(dq) && std::isfinite(q_out))) return std::nullopt;
+    return wrap_angle ? tools::limit_rad(q_out) : q_out;
+  };
+  auto predict_gimbal_yp = [&](double tau, double fallback_yaw, double fallback_pitch,
+                               double & out_yaw, double & out_pitch) {
+    if (!gimbal_yp.has_value() || !std::isfinite(tau) || tau < 0.0 ||
+        !std::isfinite((*gimbal_yp)[0]) || !std::isfinite((*gimbal_yp)[1])) {
+      out_yaw = fallback_yaw;
+      out_pitch = fallback_pitch;
+      return;
+    }
+    if (kHermiteLatencyMode > 0) {
+      const int k_now_y = use_causal_yaw ? 0 : now_idx;
+      const int k_now_p = use_causal_pitch ? 0 : now_idx;
+      const int k_last_y = static_cast<int>(yaw_solver_->work->x.cols()) - 1;
+      const int k_last_p = static_cast<int>(pitch_solver_->work->x.cols()) - 1;
+      const double y_scale = use_yaw_plant_ ? 1.0 : kPosScale;
+      const double y_vscale = use_yaw_plant_ ? 1.0 : kVelScale;
+      const double p_scale = use_pitch_plant_ ? 1.0 : kPosScale;
+      const double p_vscale = use_pitch_plant_ ? 1.0 : kVelScale;
+      const double p_off_pos = use_pitch_plant_ ? 0.0 : pitch0;
+      const auto q_y0 = hermite_eval(
+        yaw_solver_->work->x, k_now_y, k_last_y, y_scale, y_vscale, yaw0, 0.0, true);
+      const auto q_yt = hermite_eval(
+        yaw_solver_->work->x, k_now_y, k_last_y, y_scale, y_vscale, yaw0, tau, true);
+      const auto q_p0 = hermite_eval(
+        pitch_solver_->work->x, k_now_p, k_last_p, p_scale, p_vscale, p_off_pos, 0.0, false);
+      const auto q_pt = hermite_eval(
+        pitch_solver_->work->x, k_now_p, k_last_p, p_scale, p_vscale, p_off_pos, tau, false);
+      double decay = 1.0;
+      if (kHermiteLatencyMode == 2) {
+        decay = std::exp(-tau / 0.030);
+      } else if (kHermiteLatencyMode == 3) {
+        const double blend = std::clamp((tau - 0.030) / 0.025, 0.0, 1.0);
+        decay = (1.0 - blend) + blend * std::exp(-tau / 0.030);
+      }
+      if (!std::isfinite(decay)) {
+        out_yaw = fallback_yaw;
+        out_pitch = fallback_pitch;
+        return;
+      }
+      // 仅当起点与目标时刻均成功从同一参考轨迹插值时才施加残差补偿，杜绝 fallback 被重复补偿
+      if (q_y0.has_value() && q_yt.has_value()) {
+        const double cand_y =
+          tools::limit_rad(*q_yt + decay * tools::limit_rad((*gimbal_yp)[0] - *q_y0));
+        out_yaw = std::isfinite(cand_y) ? cand_y : fallback_yaw;
+      } else {
+        out_yaw = fallback_yaw;
+      }
+      if (q_p0.has_value() && q_pt.has_value()) {
+        const double cand_p = *q_pt + decay * ((*gimbal_yp)[1] - *q_p0);
+        out_pitch = std::isfinite(cand_p) ? cand_p : fallback_pitch;
+      } else {
+        out_pitch = fallback_pitch;
+      }
+    } else {
+      double lead_dy = std::clamp(gimbal_vel_filt_[0] * tau, -0.35, 0.35);
+      double lead_dp = std::clamp(gimbal_vel_filt_[1] * tau, -0.20, 0.20);
+      const double to_sol_y = tools::limit_rad(fallback_yaw - (*gimbal_yp)[0]);
+      if (lead_dy * to_sol_y > 0.0) {
+        if (std::abs(lead_dy) > std::abs(to_sol_y)) lead_dy = to_sol_y;
+      } else {
+        lead_dy = std::clamp(lead_dy, -0.008, 0.008);
+      }
+      const double to_sol_p = fallback_pitch - (*gimbal_yp)[1];
+      if (lead_dp * to_sol_p > 0.0) {
+        if (std::abs(lead_dp) > std::abs(to_sol_p)) lead_dp = to_sol_p;
+      } else {
+        lead_dp = std::clamp(lead_dp, -0.006, 0.006);
+      }
+      out_yaw = tools::limit_rad((*gimbal_yp)[0] + lead_dy);
+      out_pitch = (*gimbal_yp)[1] + lead_dp;
+    }
+  };
+
   // 优先从不可变观测快照 target_obs 严格单次正向预测到出膛命中时刻 obs_to_now + eff_fire_latency_s + fly_time，
   // 且我方云台原点仅扣除发射前位移 self_vel * (obs_to_now + eff_fire_latency_s)，飞行段由 ballistic_point_3d 负责。
   Target hit_now = anchor;
@@ -1541,33 +1664,21 @@ Plan Planner::plan_impl(
         : (use_pitch_plant_ ? pitch_solver_->work->x(0, lat_idx)
                             : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale));
 
-    double lead_dy = std::clamp(gimbal_vel_filt_[0] * eff_fire_latency_s, -0.10, 0.10);
-    double lead_dp = std::clamp(gimbal_vel_filt_[1] * eff_fire_latency_s, -0.08, 0.08);
-    // 防止长 fire_latency_s_ 下恒速外推越过 MPC 闭环规划位置（消除换板入窗 30-40ms 假断火与震动放大）
-    const double to_sol_y = tools::limit_rad(sol_yaw_lat - (*gimbal_yp)[0]);
-    if (lead_dy * to_sol_y > 0.0) {
-      if (std::abs(lead_dy) > std::abs(to_sol_y)) lead_dy = to_sol_y;
-    } else {
-      lead_dy = std::clamp(lead_dy, -0.008, 0.008);
-    }
-    const double to_sol_p = sol_pitch_lat - (*gimbal_yp)[1];
-    if (lead_dp * to_sol_p > 0.0) {
-      if (std::abs(lead_dp) > std::abs(to_sol_p)) lead_dp = to_sol_p;
-    } else {
-      lead_dp = std::clamp(lead_dp, -0.006, 0.006);
-    }
+    double pred_yaw = (*gimbal_yp)[0];
+    double pred_pitch = (*gimbal_yp)[1];
+    predict_gimbal_yp(eff_fire_latency_s, sol_yaw_lat, sol_pitch_lat, pred_yaw, pred_pitch);
     // 扣除静态零偏后得到炮口在世界系的真实出膛弹道方向
     const double y_off = yaw_offset_.load(std::memory_order_relaxed);
     const double p_off = pitch_offset_.load(std::memory_order_relaxed);
     const double cr = std::cos(active_self_motion_.roll);
     const double sr = std::sin(active_self_motion_.roll);
-    const double shot_yaw = tools::limit_rad((*gimbal_yp)[0] + lead_dy - (y_off * cr - p_off * sr));
-    const double shot_pitch = (*gimbal_yp)[1] + lead_dp + (p_off * cr + y_off * sr);
+    const double shot_yaw = tools::limit_rad(pred_yaw - (y_off * cr - p_off * sr));
+    const double shot_pitch = pred_pitch + (p_off * cr + y_off * sr);
     plan.diag.pred_fire_yaw_world = shot_yaw;
     plan.diag.yaw_err = tools::limit_rad((*gimbal_yp)[0] - now_aim_yaw);
     plan.diag.pitch_err = (*gimbal_yp)[1] - now_aim_pitch;
-    plan.fire =
-      check_ballistic_hit(hit_now, bullet_speed, fly_time, shot_yaw, shot_pitch, &plan.diag);
+    plan.fire = check_ballistic_hit(
+      hit_now, bullet_speed, fly_time, shot_yaw, shot_pitch, &plan.diag, eff_fire_latency_s);
   } else {
     // 无云台反馈时退回 MPC 规划状态检查
     const int fire_idx = std::clamp(now_idx + shoot_offset_, 0, HORIZON - 1);
@@ -1606,7 +1717,7 @@ Plan Planner::plan_impl(
     plan.diag.yaw_err = tools::limit_rad(planned_yaw - now_aim_yaw);
     plan.diag.pitch_err = planned_pitch - now_aim_pitch;
     const bool ballistic_ok = check_ballistic_hit(
-      hit_now, bullet_speed, fly_time, planned_yaw, planned_pitch, &plan.diag);
+      hit_now, bullet_speed, fly_time, planned_yaw, planned_pitch, &plan.diag, eff_fire_latency_s);
     const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
     if (use_prob) {
       plan.fire = ballistic_ok;
@@ -1636,23 +1747,16 @@ Plan Planner::plan_impl(
           double f_pitch = ref_pitch + off_p;
           if (gimbal_yp.has_value()) {
             const double t_ahead = eff_fire_latency_s + static_cast<double>(k) * DT;
-            const double ext_y = std::clamp(gimbal_vel_filt_[0] * t_ahead, -0.35, 0.35);
-            const double ext_p = std::clamp(gimbal_vel_filt_[1] * t_ahead, -0.20, 0.20);
-            const double to_ref_y = tools::limit_rad(ref_yaw - (*gimbal_yp)[0]);
-            const double to_ref_p = ref_pitch - (*gimbal_yp)[1];
-            const double use_dy =
-              (ext_y * to_ref_y > 0.0)
-                ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
-                : 0.0;
-            const double use_dp =
-              (ext_p * to_ref_p > 0.0)
-                ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
-                : 0.0;
-            f_yaw = tools::limit_rad((*gimbal_yp)[0] + use_dy - off_y);
-            f_pitch = (*gimbal_yp)[1] + use_dp + off_p;
+            double pred_y = ref_yaw;
+            double pred_p = ref_pitch;
+            predict_gimbal_yp(t_ahead, ref_yaw, ref_pitch, pred_y, pred_p);
+            f_yaw = tools::limit_rad(pred_y - off_y);
+            f_pitch = pred_p + off_p;
           }
           FireDiagnostics tmp_diag{};
-          check_ballistic_hit(hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag);
+          check_ballistic_hit(
+            hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag,
+            eff_fire_latency_s + static_cast<double>(k) * DT);
           p_seq[k] = (tmp_diag.valid && tmp_diag.geo_ok) ? tmp_diag.p_hit : 0.0;
         }
         last_prob_fire_ = saved_last_fire;
@@ -1706,21 +1810,16 @@ Plan Planner::plan_impl(
         double stop_yaw = tools::limit_rad(stop_ref_yaw - off_y);
         double stop_pitch = stop_ref_pitch + off_p;
         if (gimbal_yp.has_value()) {
-          const double ext_y = std::clamp(gimbal_vel_filt_[0] * fire_stop_horizon_s_, -0.15, 0.15);
-          const double ext_p = std::clamp(gimbal_vel_filt_[1] * fire_stop_horizon_s_, -0.10, 0.10);
-          const double to_ref_y = tools::limit_rad(stop_ref_yaw - (*gimbal_yp)[0]);
-          const double to_ref_p = stop_ref_pitch - (*gimbal_yp)[1];
-          const double dy = (ext_y * to_ref_y > 0.0)
-                              ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
-                              : 0.0;
-          const double dp = (ext_p * to_ref_p > 0.0)
-                              ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
-                              : 0.0;
-          stop_yaw = tools::limit_rad((*gimbal_yp)[0] + dy - off_y);
-          stop_pitch = (*gimbal_yp)[1] + dp + off_p;
+          double pred_y = stop_ref_yaw;
+          double pred_p = stop_ref_pitch;
+          predict_gimbal_yp(fire_stop_horizon_s_, stop_ref_yaw, stop_ref_pitch, pred_y, pred_p);
+          stop_yaw = tools::limit_rad(pred_y - off_y);
+          stop_pitch = pred_p + off_p;
         }
         FireDiagnostics stop_diag{};
-        if (!check_ballistic_hit(hit_stop, bullet_speed, fly_time, stop_yaw, stop_pitch, &stop_diag)) {
+        if (!check_ballistic_hit(
+              hit_stop, bullet_speed, fly_time, stop_yaw, stop_pitch, &stop_diag,
+              fire_stop_horizon_s_)) {
           plan.fire = false;
         }
       }
@@ -1765,23 +1864,17 @@ Plan Planner::plan_impl(
         double f_yaw = ref_yaw - off_y;
         double f_pitch = ref_pitch + off_p;
         if (gimbal_yp.has_value()) {
-          const double t_ahead = eff_fire_latency_s + k * DT;
-          const double ext_y = std::clamp(gimbal_vel_filt_[0] * t_ahead, -0.35, 0.35);
-          const double ext_p = std::clamp(gimbal_vel_filt_[1] * t_ahead, -0.20, 0.20);
-          const double to_ref_y = tools::limit_rad(ref_yaw - (*gimbal_yp)[0]);
-          const double to_ref_p = ref_pitch - (*gimbal_yp)[1];
-          const double use_dy = (ext_y * to_ref_y > 0.0)
-                                  ? std::copysign(std::min(std::abs(ext_y), std::abs(to_ref_y)), to_ref_y)
-                                  : 0.0;
-          const double use_dp = (ext_p * to_ref_p > 0.0)
-                                  ? std::copysign(std::min(std::abs(ext_p), std::abs(to_ref_p)), to_ref_p)
-                                  : 0.0;
-          f_yaw = tools::limit_rad((*gimbal_yp)[0] + use_dy - off_y);
-          f_pitch = (*gimbal_yp)[1] + use_dp + off_p;
+          const double t_ahead = eff_fire_latency_s + static_cast<double>(k) * DT;
+          double pred_y = ref_yaw;
+          double pred_p = ref_pitch;
+          predict_gimbal_yp(t_ahead, ref_yaw, ref_pitch, pred_y, pred_p);
+          f_yaw = tools::limit_rad(pred_y - off_y);
+          f_pitch = pred_p + off_p;
         }
         FireDiagnostics tmp_diag{};
-        const bool f_ok =
-          check_ballistic_hit(hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag);
+        const bool f_ok = check_ballistic_hit(
+          hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag,
+          eff_fire_latency_s + static_cast<double>(k) * DT);
         const bool f_fire = use_prob
                               ? f_ok
                               : (tmp_diag.valid && tmp_diag.cos_inc >= cos_max_inc && f_ok);

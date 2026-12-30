@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "io/sim/sim_delay_model.hpp"
 #include "io/sim/sim_gimbal_model.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/target.hpp"
@@ -282,6 +283,242 @@ int run_roi_eval(const std::string & cfg)
   return 0;
 }
 
+int run_delay_bench(const std::string & cfg)
+{
+  // 使用真实 io::SimDelayModel 边沿延迟对比不同延迟补偿策略（固定随机种子，配对可复现）
+  struct DelayCase
+  {
+    std::string name;
+    double dist_m;
+    double target_w;
+    double warm_ms;
+    double cold_ms;
+    double jitter_ms;
+    double uniform_ms;
+  };
+  const std::vector<DelayCase> cases = {
+    {"1.稳态26ms/抖动5ms(3m,w=6)", 3.0, 6.0, 26.0, -1.0, 5.0, 0.0},
+    {"2.稳态26ms/高转速(3m,w=8)", 3.0, 8.0, 26.0, -1.0, 5.0, 0.0},
+    {"3.高延迟60ms/抖动10ms(3m,w=6)", 3.0, 6.0, 60.0, -1.0, 10.0, 0.0},
+    {"4.高延迟80ms/抖动15ms(3m,w=6)", 3.0, 6.0, 80.0, -1.0, 15.0, 0.0},
+    {"5.均匀齿距26+U30(3m,w=6)", 3.0, 6.0, 26.0, -1.0, 5.0, 30.0},
+    {"6.冷热混合26/79ms(3m,w=6)", 3.0, 6.0, 26.0, 79.0, 10.0, 0.0},
+  };
+
+  auto eval_one = [&](const DelayCase & dc, double comp_lat_s, double comp_jit_s, double comp_uni_s,
+                      int dp_steps, uint32_t seed) -> EvalStats {
+    auto_aim::Planner planner(cfg);
+    planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+    planner.set_fire_latency(comp_lat_s);
+    planner.set_fire_delay_jitter(comp_jit_s);
+    planner.set_fire_delay_uniform(comp_uni_s);
+    planner.set_fire_dp_config(dp_steps);
+    auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+
+    io::SimDelayModelConfig dcfg{};
+    dcfg.enabled = true;
+    dcfg.fire_delay_ms = dc.warm_ms;
+    dcfg.fire_cold_delay_ms = dc.cold_ms;
+    dcfg.fire_cold_idle_ms = 120.0;
+    dcfg.fire_jitter_ms = dc.jitter_ms;
+    dcfg.fire_uniform_ms = dc.uniform_ms;
+    dcfg.seed = seed;
+    io::SimDelayModel delay_model(dcfg);
+
+    const double bullet_speed = 23.0;
+    tools::SimMetrics gt_metrics(10.0, planner.air_k());
+    const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+    auto_aim::Target gt_target(dc.dist_m, dc.target_w, 0.23, 0.03);
+    gt_target.name = auto_aim::ArmorName::three;
+    gt_target.armor_type = auto_aim::ArmorType::small;
+
+    const double dt = 0.01;
+    const int steps = 2000;  // 20 s
+    gimbal_model.reset(0.0, 0.0, 0ULL);
+    EvalStats st;
+    for (int k = 0; k < steps; ++k) {
+      const double t_sec = k * dt;
+      const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+      if (k > 0) gt_target.predict(dt, Eigen::Vector3d::Zero());
+      auto_aim::Target est_target = gt_target;
+      auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est_target.ekf());
+      ekf.P.setZero();
+      ekf.P(0, 0) = 0.020 * 0.020;
+      ekf.P(2, 2) = 0.020 * 0.020;
+      ekf.P(4, 4) = 0.010 * 0.010;
+      ekf.P(6, 6) = 0.05 * 0.05;
+      ekf.P(7, 7) = 0.04;
+      ekf.P(8, 8) = 0.008 * 0.008;
+      const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      auto_aim::SelfMotion sm;
+      sm.muzzle_in_gimbal = muzzle_in_gimbal;
+      auto plan = planner.plan(est_target, bullet_speed, cur_yp, sm);
+      gimbal_model.step(
+        plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+      const bool active = (t_sec >= 0.4) && plan.control;
+      const bool raw_fire = active && plan.fire;
+      const bool delayed_fire = delay_model.step_fire(ts_ns, raw_fire);
+      if (active) {
+        st.ctrl_frames++;
+        if (raw_fire) st.fire_frames++;
+      }
+      std::vector<tools::SimArmorPlate> gt_plates;
+      for (const auto & a : gt_target.armor_xyzayp_list()) {
+        tools::SimArmorPlate p;
+        p.center = a.head<3>();
+        p.yaw = a[3];
+        p.ring_roll = a[4];
+        p.ring_pitch = a[5];
+        p.mount_pitch = 15.0 * M_PI / 180.0;
+        p.width = 0.135;
+        p.height = 0.125;
+        gt_plates.push_back(p);
+      }
+      const Eigen::Matrix3d R_g2w =
+        (Eigen::AngleAxisd(cur_yp[0], Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(cur_yp[1], Eigen::Vector3d::UnitY()))
+          .toRotationMatrix();
+      auto snap = gt_metrics.update(
+        t_sec, Eigen::Vector3d(cur_yp[0], cur_yp[1], 0.0), active, plan.ref_yaw, plan.ref_pitch,
+        delayed_fire, bullet_speed, gt_plates, R_g2w * muzzle_in_gimbal, Eigen::Vector3d::Zero());
+      st.shots = snap.shots;
+      st.hits = snap.hits;
+      st.resolved = snap.resolved;
+    }
+    return st;
+  };
+
+  std::printf("================ 真实拨盘延迟 A/B 基准 (20s/工况, Hermite=%s) ================\n",
+    (std::getenv("PLANNER_HERMITE_LATENCY") && std::getenv("PLANNER_HERMITE_LATENCY")[0] == '0')
+      ? "OFF(旧LPF)"
+      : "ON(新Hermite)");
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const auto & dc = cases[i];
+    const double mean_s = (dc.warm_ms + 0.5 * dc.uniform_ms) * 1e-3;
+    const double jit_s = dc.jitter_ms * 1e-3;
+    const double uni_s = dc.uniform_ms * 1e-3;
+    const uint32_t seed = 202700 + static_cast<uint32_t>(i);
+    const auto s0 = eval_one(dc, 0.0, 0.005, 0.0, 0, seed);
+    const auto s1 = eval_one(dc, mean_s, jit_s, 0.0, 0, seed);
+    const auto s2 = eval_one(dc, mean_s, jit_s, uni_s, 0, seed);
+    const auto s3 = eval_one(dc, mean_s, jit_s, uni_s, 20, seed);
+    std::printf(
+      "\n--- %s ---\n"
+      "  无补偿(0ms)        : hit=%5.1f%% (%3u/%3u) duty=%5.1f%% h/s=%.2f\n"
+      "  标量延迟+抖动      : hit=%5.1f%% (%3u/%3u) duty=%5.1f%% h/s=%.2f\n"
+      "  +精确均匀相位T_u   : hit=%5.1f%% (%3u/%3u) duty=%5.1f%% h/s=%.2f\n"
+      "  +滚动DP(K=20)      : hit=%5.1f%% (%3u/%3u) duty=%5.1f%% h/s=%.2f\n",
+      dc.name.c_str(),
+      s0.hit_rate() * 100.0, s0.hits, s0.resolved, s0.fire_duty() * 100.0, s0.hits / 19.6,
+      s1.hit_rate() * 100.0, s1.hits, s1.resolved, s1.fire_duty() * 100.0, s1.hits / 19.6,
+      s2.hit_rate() * 100.0, s2.hits, s2.resolved, s2.fire_duty() * 100.0, s2.hits / 19.6,
+      s3.hit_rate() * 100.0, s3.hits, s3.resolved, s3.fire_duty() * 100.0, s3.hits / 19.6);
+  }
+  return 0;
+}
+
+int run_pred_audit(const std::string & cfg)
+{
+  // 独立未来实测云台姿态真值评估（全样本、无门控选择偏差）：
+  // 对比不同模式在 tau = 0 / 26 / 60 / 80 ms 下对真实 SimGimbalModel 未来姿态的预测误差
+  // 指标：Bias / MAE / RMSE / P95 / P99 (deg)
+  auto_aim::Planner planner(cfg);
+  planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+  planner.set_fire_delay_jitter(0.005);
+  auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+
+  const char * mode_env = std::getenv("PLANNER_HERMITE_LATENCY");
+  const int mode = !mode_env ? 1 : std::atoi(mode_env);
+  const double bullet_speed = 23.0;
+  const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+  const double dt = 0.01;
+  const int steps = 2000;  // 20 s = 2000 frames
+
+  struct HorizonSpec
+  {
+    const char * label;
+    double tau_s;
+    int shift_steps;  // 若为整数倍 dt 则无插值，26ms 用真实 500Hz 子步对齐
+  };
+  // 为消除评估自身取整误差，使用线性插值在未来 10ms 网格间取精确时刻 t + tau
+  const std::vector<double> taus_ms = {0.0, 26.0, 60.0, 80.0};
+
+  std::printf("================ 独立未来实测姿态预测误差审计 (全样本, MODE=%d) ================\n", mode);
+  for (double tau_ms : taus_ms) {
+    const double tau_s = tau_ms * 1e-3;
+    planner.set_fire_latency(tau_s);
+    gimbal_model.reset(0.0, 0.0, 0ULL);
+    auto_aim::Target gt_target(3.0, 8.0, 0.23, 0.03);
+    gt_target.name = auto_aim::ArmorName::three;
+    gt_target.armor_type = auto_aim::ArmorType::small;
+
+    std::vector<double> pred_yaw_hist(steps, 0.0);
+    std::vector<double> actual_yaw_hist(steps, 0.0);
+    std::vector<bool> valid_hist(steps, false);
+
+    for (int k = 0; k < steps; ++k) {
+      const double t_sec = k * dt;
+      const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+      if (k > 0) gt_target.predict(dt, Eigen::Vector3d::Zero());
+      auto_aim::Target est_target = gt_target;
+      auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est_target.ekf());
+      ekf.P.setZero();
+      ekf.P(0, 0) = 0.020 * 0.020;
+      ekf.P(2, 2) = 0.020 * 0.020;
+      ekf.P(4, 4) = 0.010 * 0.010;
+      ekf.P(6, 6) = 0.05 * 0.05;
+      ekf.P(7, 7) = 0.04;
+      ekf.P(8, 8) = 0.008 * 0.008;
+
+      const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      actual_yaw_hist[k] = cur_yp[0];
+      auto_aim::SelfMotion sm;
+      sm.muzzle_in_gimbal = muzzle_in_gimbal;
+      auto plan = planner.plan(est_target, bullet_speed, cur_yp, sm);
+      pred_yaw_hist[k] = plan.diag.pred_fire_yaw_world;
+      valid_hist[k] = (t_sec >= 0.4) && plan.control && std::isfinite(plan.diag.pred_fire_yaw_world);
+      gimbal_model.step(
+        plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+    }
+
+    std::vector<double> errs;
+    std::vector<double> abs_errs;
+    const double r = tau_s / dt;
+    const int k0 = static_cast<int>(std::floor(r));
+    const double frac = r - static_cast<double>(k0);
+    for (int k = 0; k < steps; ++k) {
+      if (!valid_hist[k]) continue;
+      const int idx0 = k + k0;
+      const int idx1 = idx0 + (frac > 1e-9 ? 1 : 0);
+      if (idx1 >= steps) continue;
+      const double y_true =
+        (frac > 1e-9)
+          ? tools::limit_rad(
+              actual_yaw_hist[idx0] +
+              frac * tools::limit_rad(actual_yaw_hist[idx1] - actual_yaw_hist[idx0]))
+          : actual_yaw_hist[idx0];
+      const double e_deg = tools::limit_rad(pred_yaw_hist[k] - y_true) * (180.0 / M_PI);
+      errs.push_back(e_deg);
+      abs_errs.push_back(std::abs(e_deg));
+    }
+    if (errs.empty()) continue;
+    double sum = 0.0, sum_abs = 0.0, sum_sq = 0.0;
+    for (double e : errs) {
+      sum += e;
+      sum_abs += std::abs(e);
+      sum_sq += e * e;
+    }
+    const double n = static_cast<double>(errs.size());
+    std::sort(abs_errs.begin(), abs_errs.end());
+    const double p95 = abs_errs[static_cast<size_t>(0.95 * (abs_errs.size() - 1))];
+    const double p99 = abs_errs[static_cast<size_t>(0.99 * (abs_errs.size() - 1))];
+    std::printf(
+      "  tau=%4.0fms (N=%4zu) | Bias=%+6.3f° | MAE=%6.3f° | RMSE=%6.3f° | P95=%6.3f° | P99=%6.3f°\n",
+      tau_ms, errs.size(), sum / n, sum_abs / n, std::sqrt(sum_sq / n), p95, p99);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -289,6 +526,12 @@ int main(int argc, char ** argv)
   const std::string cfg = "configs/sim.yaml";
   if (argc > 1 && std::strcmp(argv[1], "--eval-roi") == 0) {
     return run_roi_eval(cfg);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--bench-delay") == 0) {
+    return run_delay_bench(cfg);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--audit-pred") == 0) {
+    return run_pred_audit(cfg);
   }
 
   const std::vector<Scenario> scenarios = {
