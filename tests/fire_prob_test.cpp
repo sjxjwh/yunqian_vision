@@ -1340,6 +1340,190 @@ int main(int argc, char ** argv)
     }
     return 0;
   }
+  if (argc > 1 && std::strcmp(argv[1], "--audit-info") == 0) {
+    struct ScSpec
+    {
+      const char * name;
+      double dist_m, target_w, self_vy, roll_deg, gun_sig_deg;
+      double warm_ms, cold_ms, jitter_ms;
+    };
+    const std::vector<ScSpec> specs = {
+      {"1.低速(3m,w=4)   ", 3.0, 4.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0},
+      {"2.中速(3m,w=6)   ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0},
+      {"3.高速(3m,w=8)   ", 3.0, 8.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0},
+      {"4.横移(3.2m,2m/s)", 3.2, 6.0, 2.0, 0.0, 0.20, 26.0, -1.0, 5.0},
+      {"5.滚转(3.2m,15°) ", 3.2, 7.0, 2.0, 15.0, 0.20, 26.0, -1.0, 5.0},
+      {"6.远距(5m,0.45°) ", 5.0, 6.0, 0.0, 0.0, 0.45, 26.0, -1.0, 5.0},
+      {"7.高延迟(80±15ms)", 3.0, 6.0, 0.0, 0.0, 0.20, 80.0, -1.0, 15.0},
+      {"8.冷热(26/79ms)  ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, 79.0, 10.0},
+    };
+    struct PredStats
+    {
+      std::vector<double> errs, vys;
+    };
+    struct LadderRes
+    {
+      int hits = 0, resolved = 0;
+      double sum_e = 0.0, sum_e2 = 0.0;
+      int n_e = 0;
+      double sum_vy = 0.0, sum_vy2 = 0.0, sum_evy = 0.0;
+      std::vector<double> abs_e;
+    };
+    auto eval_ladder = [&](const ScSpec & sc, bool oracle_ekf, bool oracle_pred, uint32_t seed) -> LadderRes {
+      auto_aim::Planner planner(cfg);
+      planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+      planner.set_gun_sigma_deg(sc.gun_sig_deg, sc.gun_sig_deg);
+      const double mean_s = oracle_pred ? 0.0 : (sc.warm_ms * 1e-3);
+      planner.set_fire_latency(mean_s);
+      planner.set_fire_delay_jitter(oracle_pred ? 0.0 : (sc.jitter_ms * 1e-3));
+      if (!oracle_pred && sc.cold_ms >= 0.0) {
+        planner.set_fire_cold_latency(sc.cold_ms * 1e-3, 0.120, 0.020);
+      }
+      auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+      gimbal_model.reset(0.0, 0.0, 0ULL);
+      io::SimDelayModelConfig dcfg{};
+      dcfg.enabled = !oracle_pred;
+      dcfg.fire_delay_ms = oracle_pred ? 0.0 : sc.warm_ms;
+      dcfg.fire_cold_delay_ms = oracle_pred ? -1.0 : sc.cold_ms;
+      dcfg.fire_cold_idle_ms = 120.0;
+      dcfg.fire_jitter_ms = oracle_pred ? 0.0 : sc.jitter_ms;
+      dcfg.seed = seed;
+      io::SimDelayModel delay_model(dcfg);
+      std::mt19937 rng(seed + 100);
+      std::normal_distribution<double> n01(0.0, 1.0);
+      std::uniform_real_distribution<double> u_phase(-M_PI, M_PI);
+      const double dir = (seed % 2 == 0) ? 1.0 : -1.0;
+      const double D2R = M_PI / 180.0;
+      const double bullet_speed = 23.0;
+      const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+      tools::SimMetrics gt_metrics(10.0, planner.air_k());
+      auto_aim::Target gt_target(sc.dist_m, dir * sc.target_w, 0.23, 0.03);
+      gt_target.name = auto_aim::ArmorName::three;
+      gt_target.armor_type = auto_aim::ArmorType::small;
+      const_cast<tools::ExtendedKalmanFilter &>(gt_target.ekf()).x[6] = u_phase(rng);
+      constexpr double kPosSig = 0.015, kZSig = 0.008, kPhiSig = 0.035, kWSig = 0.25;
+      const double dt = 0.01;
+      const double ar_a = std::exp(-dt / 0.15);
+      const double ar_b = std::sqrt(1.0 - ar_a * ar_a);
+      double ex = kPosSig * n01(rng), ey = kPosSig * n01(rng), ez = kZSig * n01(rng);
+      double ep = kPhiSig * n01(rng), ew = kWSig * n01(rng);
+      // Record delayed prediction residual over full 3 strafe periods (12.0s)
+      struct Entry { double t, pred_y, vy; };
+      std::vector<Entry> q;
+      std::size_t qhead = 0;
+      LadderRes lr;
+      const int steps = 1240;  // 0.4s warmup + 12.0s (exact 3 strafe periods)
+      for (int k = 0; k < steps; ++k) {
+        const double t_sec = k * dt;
+        const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+        const Eigen::Vector3d cur_v(0.0, sc.self_vy * std::cos(2.0 * M_PI * t_sec / 4.0), 0.0);
+        const Eigen::Vector3d cur_a(
+          0.0, -sc.self_vy * (2.0 * M_PI / 4.0) * std::sin(2.0 * M_PI * t_sec / 4.0), 0.0);
+        if (k > 0) {
+          gt_target.predict(dt, cur_v);
+          ex = ar_a * ex + ar_b * kPosSig * n01(rng);
+          ey = ar_a * ey + ar_b * kPosSig * n01(rng);
+          ez = ar_a * ez + ar_b * kZSig * n01(rng);
+          ep = ar_a * ep + ar_b * kPhiSig * n01(rng);
+          ew = ar_a * ew + ar_b * kWSig * n01(rng);
+        }
+        auto_aim::Target est = gt_target;
+        auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est.ekf());
+        if (!oracle_ekf) {
+          ekf.x[0] += ex; ekf.x[2] += ey; ekf.x[4] += ez;
+          ekf.x[6] = tools::limit_rad(ekf.x[6] + ep); ekf.x[7] += ew;
+        }
+        ekf.P.setZero();
+        ekf.P(0, 0) = oracle_ekf ? 1e-8 : (kPosSig * kPosSig);
+        ekf.P(2, 2) = oracle_ekf ? 1e-8 : (kPosSig * kPosSig);
+        ekf.P(4, 4) = oracle_ekf ? 1e-8 : (kZSig * kZSig);
+        ekf.P(6, 6) = oracle_ekf ? 1e-8 : (kPhiSig * kPhiSig);
+        ekf.P(7, 7) = oracle_ekf ? 1e-8 : (kWSig * kWSig);
+        ekf.P(8, 8) = oracle_ekf ? 1e-8 : (0.008 * 0.008);
+        const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+        auto_aim::SelfMotion sm;
+        sm.vel = cur_v; sm.acc = cur_a; sm.roll = sc.roll_deg * D2R;
+        sm.muzzle_in_gimbal = muzzle_in_gimbal;
+        auto plan = planner.plan(est, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
+        bool use_fire = plan.fire;
+        if (oracle_pred) {
+          // L3 对比：用真值无延迟（仅衡量 L0->L1->L2 观测与目标误差上限）
+          use_fire = plan.fire;
+        }
+        gimbal_model.step(plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+        const bool active = (t_sec >= 0.4) && plan.control;
+        if (active && std::isfinite(plan.diag.pred_fire_yaw_world)) {
+          while (qhead < q.size() && q[qhead].t <= t_sec + 1e-6) {
+            const double edeg = tools::limit_rad(cur_yp[0] - q[qhead].pred_y) * 180.0 / M_PI;
+            lr.sum_e += edeg; lr.sum_e2 += edeg * edeg; lr.n_e++;
+            lr.sum_vy += q[qhead].vy; lr.sum_vy2 += q[qhead].vy * q[qhead].vy;
+            lr.sum_evy += edeg * q[qhead].vy;
+            lr.abs_e.push_back(std::abs(edeg));
+            ++qhead;
+          }
+          q.push_back({t_sec + mean_s, plan.diag.pred_fire_yaw_world, cur_v.y()});
+        }
+        const bool raw_fire = active && use_fire;
+        const bool delayed_fire = delay_model.step_fire(ts_ns, raw_fire);
+        const double sy = cur_yp[0] + sc.gun_sig_deg * D2R * n01(rng);
+        const double sp = cur_yp[1] + sc.gun_sig_deg * D2R * n01(rng);
+        std::vector<tools::SimArmorPlate> plates;
+        for (const auto & a : gt_target.armor_xyzayp_list()) {
+          tools::SimArmorPlate p;
+          p.center = a.head<3>(); p.yaw = a[3]; p.ring_roll = a[4]; p.ring_pitch = a[5];
+          p.mount_pitch = 15.0 * D2R; p.width = 0.135; p.height = 0.125;
+          plates.push_back(p);
+        }
+        const Eigen::Matrix3d R_g2w =
+          (Eigen::AngleAxisd(cur_yp[0], Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(cur_yp[1], Eigen::Vector3d::UnitY()) *
+           Eigen::AngleAxisd(sm.roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
+        auto snap = gt_metrics.update(
+          t_sec, Eigen::Vector3d(sy, sp, sm.roll), active, plan.ref_yaw, plan.ref_pitch,
+          delayed_fire, bullet_speed, plates, R_g2w * muzzle_in_gimbal, cur_v);
+        lr.hits = snap.hits; lr.resolved = snap.resolved;
+      }
+      return lr;
+    };
+    constexpr int kSeeds = 4;
+    constexpr double kDur = 12.0;
+    std::printf("================ 信息论残差与 Oracle 阶梯审计 (%d seeds x %.1fs, exact 3 strafe cycles) ================\n", kSeeds, kDur);
+    std::printf(
+      "%-18s | %-28s | %-13s | %-13s | %-13s\n",
+      "工况", "Full-Period Bias/RMSE/P95/corrVy", "L0(Curr)", "L1(OracEKF)", "L3(FullOrac)");
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto & sc = specs[i];
+      double h0=0,n0=0,h1=0,n1=0,h3=0,n3=0;
+      double se=0,se2=0,svy=0,svy2=0,sevy=0; int ne=0;
+      std::vector<double> ae;
+      for (int s = 0; s < kSeeds; ++s) {
+        const uint32_t seed = 502700 + static_cast<uint32_t>(i * 100 + s);
+        const auto a0 = eval_ladder(sc, false, false, seed);
+        const auto a1 = eval_ladder(sc, true, false, seed);
+        const auto a3 = eval_ladder(sc, true, true, seed);
+        h0+=a0.hits; n0+=a0.resolved; h1+=a1.hits; n1+=a1.resolved; h3+=a3.hits; n3+=a3.resolved;
+        se+=a0.sum_e; se2+=a0.sum_e2; ne+=a0.n_e;
+        svy+=a0.sum_vy; svy2+=a0.sum_vy2; sevy+=a0.sum_evy;
+        ae.insert(ae.end(), a0.abs_e.begin(), a0.abs_e.end());
+      }
+      const double mean_e = ne>0 ? se/ne : 0.0;
+      const double rmse = ne>0 ? std::sqrt(se2/ne) : 0.0;
+      const double std_e = ne>0 ? std::sqrt(std::max(0.0, se2/ne - mean_e*mean_e)) : 0.0;
+      const double mv = ne>0 ? svy/ne : 0.0;
+      const double var_v = ne>0 ? std::max(0.0, svy2/ne - mv*mv) : 0.0;
+      const double cov = ne>0 ? (sevy/ne - mean_e*mv) : 0.0;
+      const double corr = (std_e > 1e-6 && var_v > 1e-8) ? cov / (std_e * std::sqrt(var_v)) : 0.0;
+      std::sort(ae.begin(), ae.end());
+      const double p95 = ae.empty() ? 0.0 : ae[static_cast<std::size_t>(0.95 * (ae.size() - 1))];
+      std::printf(
+        "%s | %+5.2f°/%4.2f°/%4.2f°/r=%+4.2f | %5.1f%%/%4.2f | %5.1f%%/%4.2f | %5.1f%%/%4.2f\n",
+        sc.name, mean_e, rmse, p95, corr,
+        n0>0?100*h0/n0:0, h0/(kSeeds*kDur),
+        n1>0?100*h1/n1:0, h1/(kSeeds*kDur),
+        n3>0?100*h3/n3:0, h3/(kSeeds*kDur));
+    }
+    return 0;
+  }
 
   const std::vector<Scenario> scenarios = {
     {"近距稳态(1.8m, sig=0.15°)", 1.8, 6.0, Eigen::Vector3d::Zero(), 0.0, false, 0.15, 0.015, 0.04, 0.004},
