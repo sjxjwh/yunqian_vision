@@ -1809,70 +1809,74 @@ Plan Planner::plan_impl(
     const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
     if (use_prob) {
       plan.fire = ballistic_ok;
-      const int dp_steps = fire_dp_horizon_steps_.load(std::memory_order_relaxed);
-      if (dp_steps > 1 && plan.control) {
-        const bool is_outpost = (hit_now.name == ArmorName::outpost);
-        const bool saved_last_fire = last_prob_fire_;
-        const int saved_hold_cnt = fire_hold_cnt_;
-        const std::size_t K =
-          std::min(static_cast<std::size_t>(dp_steps), fire_dp::kMaxHorizon);
-        std::array<double, fire_dp::kMaxHorizon> p_seq{};
-        p_seq[0] = (plan.diag.valid && plan.diag.geo_ok) ? plan.diag.p_hit : 0.0;
-
-        const double y_off = yaw_offset_.load(std::memory_order_relaxed);
-        const double p_off = pitch_offset_.load(std::memory_order_relaxed);
-        const double cr = std::cos(active_self_motion_.roll);
-        const double sr = std::sin(active_self_motion_.roll);
-        const double off_y = y_off * cr - p_off * sr;
-        const double off_p = p_off * cr + y_off * sr;
-        Target hit_k = hit_now;
-        for (std::size_t k = 1; k < K; ++k) {
-          hit_k.predict_mean_only(DT);
-          const int f_idx = std::min(now_idx + static_cast<int>(k), HORIZON - 1);
-          const double ref_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
-          const double ref_pitch = traj(2, f_idx);
-          double f_yaw = ref_yaw - off_y;
-          double f_pitch = ref_pitch + off_p;
-          if (gimbal_yp.has_value()) {
-            const double t_ahead = eff_fire_latency_s + static_cast<double>(k) * DT;
-            double pred_y = ref_yaw;
-            double pred_p = ref_pitch;
-            predict_gimbal_yp(t_ahead, ref_yaw, ref_pitch, pred_y, pred_p);
-            f_yaw = tools::limit_rad(pred_y - off_y);
-            f_pitch = pred_p + off_p;
-          }
-          FireDiagnostics tmp_diag{};
-          check_ballistic_hit(
-            hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag,
-            eff_fire_latency_s + static_cast<double>(k) * DT);
-          p_seq[k] = (tmp_diag.valid && tmp_diag.geo_ok) ? tmp_diag.p_hit : 0.0;
-        }
-        last_prob_fire_ = saved_last_fire;
-        fire_hold_cnt_ = saved_hold_cnt;
-
-        const double max_hz = std::max(1.0, max_fire_rate_hz_.load(std::memory_order_relaxed));
-        const double cfg_cd = fire_dp_cooldown_s_.load(std::memory_order_relaxed);
-        const double eff_cd = (cfg_cd > 0.0) ? cfg_cd : (1.0 / max_hz);
-        fire_dp::ScheduleConfig dp_cfg{};
-        dp_cfg.shadow_price = fire_shadow_price(plan.diag.dist, is_outpost);
-        dp_cfg.cooldown_steps = std::max(1, static_cast<int>(std::ceil(eff_cd / DT - 1e-9)));
-        dp_cfg.survival_per_step = fire_dp_survival_.load(std::memory_order_relaxed);
-        dp_cfg.switch_on_cost = fire_dp_switch_on_cost_.load(std::memory_order_relaxed);
-        dp_cfg.switch_off_cost = fire_dp_switch_off_cost_.load(std::memory_order_relaxed);
-        dp_cfg.currently_active = saved_last_fire;
-
-        const auto dp_res = fire_dp::solve_rolling_dp(p_seq.data(), K, dp_cfg);
-        plan.diag.shadow_price = dp_cfg.shadow_price;
-        plan.diag.dp_advantage = dp_res.advantage;
-        plan.fire = (plan.diag.valid && plan.diag.geo_ok) && dp_res.fire_now;
-        last_prob_fire_ = plan.fire;
-      }
     } else {
       const bool is_outpost = (hit_now.name == ArmorName::outpost);
       const double cos_max_inc =
         std::cos(effective_max_fire_angle(hit_now.ekf_x()[7], is_outpost));
       const bool blocked_or_steep = !plan.diag.valid || (plan.diag.cos_inc < cos_max_inc);
       plan.fire = !blocked_or_steep && ((plan_err < fire_thresh_) || ballistic_ok);
+    }
+  }
+  // O(K) 滚动 DP 事件调度：放在 if/else 之外，确保有云台 IMU 反馈（实车/仿真）与无反馈回退两条路径均能正常生效
+  {
+    const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
+    const int dp_steps = fire_dp_horizon_steps_.load(std::memory_order_relaxed);
+    if (use_prob && dp_steps > 1 && plan.control) {
+      const bool is_outpost = (hit_now.name == ArmorName::outpost);
+      const bool saved_last_fire = last_prob_fire_;
+      const int saved_hold_cnt = fire_hold_cnt_;
+      const std::size_t K =
+        std::min(static_cast<std::size_t>(dp_steps), fire_dp::kMaxHorizon);
+      std::array<double, fire_dp::kMaxHorizon> p_seq{};
+      p_seq[0] = (plan.diag.valid && plan.diag.geo_ok) ? plan.diag.p_hit : 0.0;
+
+      const double y_off = yaw_offset_.load(std::memory_order_relaxed);
+      const double p_off = pitch_offset_.load(std::memory_order_relaxed);
+      const double cr = std::cos(active_self_motion_.roll);
+      const double sr = std::sin(active_self_motion_.roll);
+      const double off_y = y_off * cr - p_off * sr;
+      const double off_p = p_off * cr + y_off * sr;
+      Target hit_k = hit_now;
+      for (std::size_t k = 1; k < K; ++k) {
+        hit_k.predict_mean_only(DT);
+        const int f_idx = std::min(now_idx + static_cast<int>(k), HORIZON - 1);
+        const double ref_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
+        const double ref_pitch = traj(2, f_idx);
+        double f_yaw = ref_yaw - off_y;
+        double f_pitch = ref_pitch + off_p;
+        if (gimbal_yp.has_value()) {
+          const double t_ahead = eff_fire_latency_s + static_cast<double>(k) * DT;
+          double pred_y = ref_yaw;
+          double pred_p = ref_pitch;
+          predict_gimbal_yp(t_ahead, ref_yaw, ref_pitch, pred_y, pred_p);
+          f_yaw = tools::limit_rad(pred_y - off_y);
+          f_pitch = pred_p + off_p;
+        }
+        FireDiagnostics tmp_diag{};
+        check_ballistic_hit(
+          hit_k, bullet_speed, fly_time, f_yaw, f_pitch, &tmp_diag,
+          eff_fire_latency_s + static_cast<double>(k) * DT);
+        p_seq[k] = (tmp_diag.valid && tmp_diag.geo_ok) ? tmp_diag.p_hit : 0.0;
+      }
+      last_prob_fire_ = saved_last_fire;
+      fire_hold_cnt_ = saved_hold_cnt;
+
+      const double max_hz = std::max(1.0, max_fire_rate_hz_.load(std::memory_order_relaxed));
+      const double cfg_cd = fire_dp_cooldown_s_.load(std::memory_order_relaxed);
+      const double eff_cd = (cfg_cd > 0.0) ? cfg_cd : (1.0 / max_hz);
+      fire_dp::ScheduleConfig dp_cfg{};
+      dp_cfg.shadow_price = fire_shadow_price(plan.diag.dist, is_outpost);
+      dp_cfg.cooldown_steps = std::max(1, static_cast<int>(std::ceil(eff_cd / DT - 1e-9)));
+      dp_cfg.survival_per_step = fire_dp_survival_.load(std::memory_order_relaxed);
+      dp_cfg.switch_on_cost = fire_dp_switch_on_cost_.load(std::memory_order_relaxed);
+      dp_cfg.switch_off_cost = fire_dp_switch_off_cost_.load(std::memory_order_relaxed);
+      dp_cfg.currently_active = saved_last_fire;
+
+      const auto dp_res = fire_dp::solve_rolling_dp(p_seq.data(), K, dp_cfg);
+      plan.diag.shadow_price = dp_cfg.shadow_price;
+      plan.diag.dp_advantage = dp_res.advantage;
+      plan.fire = (plan.diag.valid && plan.diag.geo_ok) && dp_res.fire_now;
+      last_prob_fire_ = plan.fire;
     }
   }
   if (latency_sup_.enabled()) {
