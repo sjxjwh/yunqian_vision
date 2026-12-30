@@ -27,6 +27,7 @@ struct ScheduleConfig
   int cooldown_steps = 10;         // 最小触发间隔 D = ceil(T_c / dt) >= 1
   double survival_per_step = 1.0;  // 单步机会留存率 gamma ∈ (0, 1]（1 - 丢失风险 q）
   double terminal_value = 0.0;     // 终端延续价值 V_K（避免时域截断偏差）
+  double rho_per_step = 0.0;       // 单位自然时间步平均净收益率 rho ∈ [0, (1-lambda)/D]（0 退化旧式）
   double switch_on_cost = 0.0;     // OFF -> ON 切换成本 C_on >= 0
   double switch_off_cost = 0.0;    // ON -> OFF 切换成本 C_off >= 0
   bool currently_active = false;   // 当前是否处于连续触发状态
@@ -53,6 +54,13 @@ inline bool eligible_prob(double p, double p_floor) noexcept
          p >= 0.0 && p <= 1.0 && p >= p_floor;
 }
 
+inline double geometric_sum(double gamma, std::size_t h) noexcept
+{
+  double s = 0.0;
+  for (std::size_t i = 0; i < h; ++i) s = 1.0 + gamma * s;
+  return s;
+}
+
 inline ScheduleResult solve_rolling_dp(
   const double * p_seq, std::size_t horizon, const ScheduleConfig & cfg) noexcept
 {
@@ -67,6 +75,8 @@ inline ScheduleResult solve_rolling_dp(
   const double p_floor =
     (std::isfinite(cfg.p_floor) && cfg.p_floor >= 0.0 && cfg.p_floor <= 1.0) ? cfg.p_floor : 1.0;
   const double v_term = std::isfinite(cfg.terminal_value) ? cfg.terminal_value : 0.0;
+  const double rho_max = (1.0 - lambda) / static_cast<double>(D);
+  const double rho = finite_clamp(cfg.rho_per_step, 0.0, rho_max, 0.0);
   const double c_on = std::isfinite(cfg.switch_on_cost) ? std::max(0.0, cfg.switch_on_cost) : 0.0;
   const double c_off = std::isfinite(cfg.switch_off_cost) ? std::max(0.0, cfg.switch_off_cost) : 0.0;
 
@@ -80,8 +90,12 @@ inline ScheduleResult solve_rolling_dp(
     const double v_wait = gamma * V[j + 1];
     const std::size_t remaining = K - j;
     const std::size_t cd = static_cast<std::size_t>(D);
+    // 精确折扣更新续值：冷却跨越终端时扣除 [K, j+D) 每拍 rho 的几何级数机会损失（rho=0 严格退化旧式）
     const double v_after_cd =
-      (cd < remaining) ? (gamma_D * V[j + cd]) : (std::pow(gamma, static_cast<double>(remaining)) * v_term);
+      (cd < remaining)
+        ? (gamma_D * V[j + cd])
+        : (std::pow(gamma, static_cast<double>(remaining)) *
+           (v_term - ((rho > 0.0) ? (rho * geometric_sum(gamma, cd - remaining)) : 0.0)));
     // 硬概率门槛谓词在 DP 内部与 j=0 出口严格一致（U_plan == U_execute），NaN/Inf/越界 fail-closed
     const bool feasible = eligible_prob(p_seq[j], p_floor);
     const double v_act = feasible ? ((p_seq[j] - lambda) + v_after_cd) : kNegInf;
