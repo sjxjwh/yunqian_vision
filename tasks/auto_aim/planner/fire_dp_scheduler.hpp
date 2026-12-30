@@ -67,10 +67,12 @@ inline ScheduleResult solve_rolling_dp(
   for (std::size_t rev = 0; rev < K; ++rev) {
     const std::size_t j = K - 1 - rev;
     const double v_wait = gamma * V[j + 1];
-    const std::size_t next_idx = j + static_cast<std::size_t>(D);
-    const double v_after_cd = (next_idx < K) ? V[next_idx] : v_term;
+    const std::size_t remaining = K - j;
+    const std::size_t cd = static_cast<std::size_t>(D);
+    const double v_after_cd =
+      (cd < remaining) ? (gamma_D * V[j + cd]) : (std::pow(gamma, static_cast<double>(remaining)) * v_term);
     const double p_j = finite_clamp(p_seq[j], 0.0, 1.0, 0.0);
-    const double v_act = (p_j - lambda) + gamma_D * v_after_cd;
+    const double v_act = (p_j - lambda) + v_after_cd;
 
     if (j == 0) {
       res.q_act = v_act;

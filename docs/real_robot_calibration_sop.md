@@ -74,6 +74,7 @@
    - 核查 CAN `0x210` → 云台 MCU 打包 → USB CDC 的实测年龄分布（中位数、P95、抖动），确保 `BaseMotionEstimator` 使用的是**采样时刻戳**而非上位机接收时刻戳。
 3. **发射延迟 `fire_latency_s`**：
    - 对比视觉发弹指令时间戳与下位机 `launch_count` / 拨弹轮光电反馈时间戳，并叠加摩擦轮加速/出膛机械时间（典型 `15~35 ms`）；在 `S2` 匀速小陀螺下核查横向落点均值 `mean(gt_y - pred_y)`，归零至 `< 5 mm`。
+   - **全队 17 mm 发射系统（平台 A: 2006/7 齿、平台 B: 3508/12 齿；不含重装 42 mm）完整交付验收与 `V1~V10` 标定流程**见 [`launcher_delivery_spec.md`](launcher_delivery_spec.md)。
 
 ---
 

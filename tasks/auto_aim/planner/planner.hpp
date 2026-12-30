@@ -10,7 +10,6 @@
 #include "tasks/auto_aim/planner/delay_rect_prob.hpp"
 #include "tasks/auto_aim/planner/fire_dp_scheduler.hpp"
 #include "tasks/auto_aim/planner/fire_latency_supervisor.hpp"
-#include "tasks/auto_aim/planner/fire_mlp.hpp"
 #include "tasks/auto_aim/target.hpp"
 #include "tinympc/tiny_api.hpp"
 
@@ -42,8 +41,8 @@ struct FireDiagnostics
   double yaw_err = 0.0;         // rad: limit_rad(muzzle_yaw - ref_yaw)
   double pitch_err = 0.0;       // rad: muzzle_pitch - ref_pitch
   double p_phys = 0.0;          // Layer 2 物理不确定度解析命中概率 ∈ [0, 1]
-  double delta_logit = 0.0;     // Layer 3 残差 MLP 输出对数几率修正 ∈ [-2, +2]
-  double p_hit = 0.0;           // 最终校准命中概率 sigmoid(logit(p_phys) + delta_logit)
+  double delta_logit = 0.0;     // 保留字段（兼容诊断日志，现恒为 0）
+  double p_hit = 0.0;           // 最终命中概率（等于 p_phys）
   double eff_thresh = 0.0;      // 本帧实际生效的动态开火概率阈值 τ ∈ [0.45, 0.90]
   int hit_plate_id = -1;        // 命中的装甲板索引（用于区分同板防吞弹与换板瞬间接发）
   float fire_rate_hz = 0.0f;    // 建议射频 (Hz)，0 表示停火
@@ -183,8 +182,6 @@ public:
   {
     return outpost_fire_prob_thresh_.load(std::memory_order_relaxed);
   }
-  void set_use_fire_mlp(bool enable) { use_fire_mlp_.store(enable, std::memory_order_relaxed); }
-  bool use_fire_mlp() const { return use_fire_mlp_.load(std::memory_order_relaxed); }
   void set_gun_sigma_deg(double sy_deg, double sp_deg)
   {
     constexpr double D2R = M_PI / 180.0;
@@ -243,6 +240,16 @@ public:
     heat_ratio_.store(std::clamp(ratio, 0.0, 1.0), std::memory_order_relaxed);
   }
   double heat_ratio() const { return heat_ratio_.load(std::memory_order_relaxed); }
+  void set_bullet_radius(double radius_m)
+  {
+    if (std::isfinite(radius_m)) bullet_radius_ = std::clamp(radius_m, 0.0, 0.05);
+  }
+  double bullet_radius() const { return bullet_radius_; }
+  void set_default_bullet_speed(double speed_mps)
+  {
+    if (std::isfinite(speed_mps)) default_bullet_speed_ = std::clamp(speed_mps, 10.0, 30.0);
+  }
+  double default_bullet_speed() const { return default_bullet_speed_; }
   void set_fire_rate_bounds(double min_hz, double max_hz)
   {
     max_fire_rate_hz_.store(std::clamp(max_hz, 1.0, 25.0), std::memory_order_relaxed);
@@ -276,6 +283,7 @@ public:
   }
   double fire_shadow_price(double dist_m, bool is_outpost = false) const;
   double effective_fire_thresh(double dist_m, bool is_outpost = false) const;
+  double effective_max_fire_angle(double target_w, bool is_outpost = false) const;
   float recommend_fire_rate_hz(
     double p_hit, double eff_thresh, bool plate_switched, bool is_outpost = false) const;
 
@@ -290,7 +298,6 @@ private:
   std::atomic<double> outpost_fire_prob_thresh_{0.45}; // 前哨站最大 DPS 概率开火阈值（不走远距 Peek 拉升）
   double fire_prob_dist_near_ = 2.0;                   // 近距爆发距离拐点 (m)
   double fire_prob_dist_far_ = 4.5;                    // 远距 Peek 距离拐点 (m)
-  std::atomic<bool> use_fire_mlp_{false};          // 启用 Layer 3 残差 MLP 修正 P_phys
   std::atomic<bool> use_correlated_fire_prob_{true}; // 默认启用相关系数 rho 精确矩形概率积分
   std::atomic<int> fire_dp_horizon_steps_{0};      // >0 启用 O(K) 有限时域滚动 DP 触发调度
   std::atomic<double> fire_dp_lambda_{-1.0};       // 显式资源影子价格 lambda（<0 回退 effective_fire_thresh）
@@ -305,7 +312,6 @@ private:
   std::atomic<double> min_fire_rate_hz_{6.0};      // 边缘窗口建议射频下限 (Hz)
   std::atomic<double> max_fire_rate_hz_{10.0};     // 单块装甲板防吞弹上限射频 (Hz，2027 17mm 理论上限 20Hz，工程保守 10~15Hz)
   int last_fire_plate_id_ = -1;
-  FireResidualMLP fire_mlp_;
   double fire_delay_jitter_s_ = 0.005;         // 发弹延迟随机抖动标准差 (s)
   double fire_delay_uniform_s_ = 0.0;          // 发弹均匀相位宽度 T_u (s)；>0 时启用精确剪切降维 P_phys
   double fire_delay_spike_prob_ = 0.0;         // 重尾尖峰概率 [0, 1)
@@ -322,11 +328,16 @@ private:
   bool analytic_zero_phase_switch_ = true;     // 双边零相位平滑器下高速段按 45° 解析切板（无重复提前偏置与滚动迟滞）
   double muzzle_z_offset_ = 0.0;
   double air_k_ = 0.0;
+  double bullet_radius_ = 0.0085;          // 弹丸半径 (m)，默认 17mm (0.0085m)，42mm 填 0.021m
+  double default_bullet_speed_ = 22.0;     // 异常弹速回退默认值 (m/s)，默认 17mm (22.0 m/s)
   double fire_thresh_;
   int shoot_offset_ = 2;
   double fire_margin_ = 0.85;
   double outpost_fire_margin_ = 0.95;
   double max_fire_angle_ = 60.0 / 57.3;
+  double stationary_max_fire_angle_ = 75.0 / 57.3;  // 对齐 cos_safe=0.25 (75.52°)，静止/慢速不因等转正而死锁
+  double stationary_angle_w_lo_ = 0.5;              // rad/s：<= 此转速使用 stationary_max_fire_angle_
+  double stationary_angle_w_hi_ = 1.5;              // rad/s：>= 此转速完全收紧至 max_fire_angle_
   double outpost_max_fire_angle_ = 70.0 / 57.3;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
   double active_delay_time_ = 0.0;

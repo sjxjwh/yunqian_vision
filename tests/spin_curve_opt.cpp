@@ -595,7 +595,6 @@ SimRunOut run_closed_loop_sim(
     planner.set_fire_prob_schedule(
       0.0, 0.0, opt.yaml_def.dist_near, opt.yaml_def.dist_far);
   }
-  planner.set_use_fire_mlp(true);
   planner.set_gun_sigma_deg(adv.gun_sigma_deg, adv.gun_sigma_deg);
   planner.set_fire_delay_jitter(adv.delay_jitter_s);
 

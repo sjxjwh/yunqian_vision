@@ -189,10 +189,29 @@ Planner::Planner(const std::string & config_path)
   if (yaml["outpost_fire_margin"]) {
     outpost_fire_margin_ = std::clamp(yaml["outpost_fire_margin"].as<double>(), 0.1, 1.1);
   }
-  if (yaml["max_fire_angle"]) max_fire_angle_ = yaml["max_fire_angle"].as<double>() / 57.3;
+  if (yaml["max_fire_angle"]) {
+    const double v = yaml["max_fire_angle"].as<double>();
+    if (std::isfinite(v)) max_fire_angle_ = std::clamp(v, 10.0, 82.0) / 57.3;
+  }
+  if (yaml["stationary_max_fire_angle"]) {
+    const double v = yaml["stationary_max_fire_angle"].as<double>();
+    if (std::isfinite(v)) stationary_max_fire_angle_ = std::clamp(v, 10.0, 82.0) / 57.3;
+  }
+  if (yaml["stationary_angle_w_lo"]) {
+    const double v = yaml["stationary_angle_w_lo"].as<double>();
+    if (std::isfinite(v) && v >= 0.0 && v < 1e3) stationary_angle_w_lo_ = v;
+  }
+  if (yaml["stationary_angle_w_hi"]) {
+    const double v = yaml["stationary_angle_w_hi"].as<double>();
+    if (std::isfinite(v) && v > 0.0 && v < 1e3) stationary_angle_w_hi_ = v;
+  }
+  // 联合校验过渡区间契约：避免缺省单侧键时将过渡宽度压到 1e-3 rad/s（近似阶跃）
+  if (!(stationary_angle_w_hi_ > stationary_angle_w_lo_ + 1e-3)) {
+    stationary_angle_w_hi_ = stationary_angle_w_lo_ + 1.0;
+  }
   if (yaml["outpost_max_fire_angle"]) {
-    outpost_max_fire_angle_ =
-      std::clamp(yaml["outpost_max_fire_angle"].as<double>(), 10.0, 82.0) / 57.3;
+    const double v = yaml["outpost_max_fire_angle"].as<double>();
+    if (std::isfinite(v)) outpost_max_fire_angle_ = std::clamp(v, 10.0, 82.0) / 57.3;
   }
   if (yaml["select_tb_max"]) {
     select_tb_max_ = std::clamp(yaml["select_tb_max"].as<double>(), 0.0, 0.06);
@@ -222,9 +241,6 @@ Planner::Planner(const std::string & config_path)
   if (yaml["fire_prob_dist_far"]) {
     fire_prob_dist_far_ =
       std::max(fire_prob_dist_near_ + 0.1, yaml["fire_prob_dist_far"].as<double>());
-  }
-  if (yaml["use_fire_mlp"]) {
-    use_fire_mlp_.store(yaml["use_fire_mlp"].as<bool>(), std::memory_order_relaxed);
   }
   if (yaml["use_correlated_fire_prob"]) {
     use_correlated_fire_prob_.store(
@@ -330,6 +346,14 @@ Planner::Planner(const std::string & config_path)
     }
   }
   tools::logger()->info("[Planner] disp_q_normal_ratio={:.4f}", disp_q_normal_ratio_);
+  if (yaml["bullet_radius"]) {
+    const double v = yaml["bullet_radius"].as<double>();
+    if (std::isfinite(v)) bullet_radius_ = std::clamp(v, 0.0, 0.05);
+  }
+  if (yaml["default_bullet_speed"]) {
+    const double v = yaml["default_bullet_speed"].as<double>();
+    if (std::isfinite(v)) default_bullet_speed_ = std::clamp(v, 10.0, 30.0);
+  }
   if (yaml["max_fire_rate_hz"]) {
     max_fire_rate_hz_.store(
       std::clamp(yaml["max_fire_rate_hz"].as<double>(), 1.0, 25.0), std::memory_order_relaxed);
@@ -378,11 +402,6 @@ Planner::Planner(const std::string & config_path)
       outpost_fire_prob_thresh_.store(std::clamp(v, 0.0, 0.95), std::memory_order_relaxed);
     },
     "outpost_fire_prob_thresh");
-  rp.add(
-    "planner.use_fire_mlp", "启用 Layer 3 残差 MLP 校准 (0/1)", 0.0, 1.0,
-    [this] { return use_fire_mlp_.load(std::memory_order_relaxed) ? 1.0 : 0.0; },
-    [this](double v) { use_fire_mlp_.store(v > 0.5, std::memory_order_relaxed); }, "use_fire_mlp",
-    1.0);
   rp.add(
     "planner.gun_sigma_yaw", "弹道偏航散布标准差 (deg)", 0.0, 5.0,
     [this] { return gun_sigma_yaw_rad_.load(std::memory_order_relaxed) * R2D; },
@@ -521,6 +540,21 @@ double Planner::effective_fire_thresh(double dist_m, bool is_outpost) const
   return std::clamp(base + delta, min_thresh, 0.90);
 }
 
+double Planner::effective_max_fire_angle(double target_w, bool is_outpost) const
+{
+  if (is_outpost) return outpost_max_fire_angle_;
+  const double spin_angle = max_fire_angle_;
+  if (!std::isfinite(target_w)) return spin_angle;
+  const double stat_angle = std::max(spin_angle, stationary_max_fire_angle_);
+  const double abs_w = std::abs(target_w);
+  const double w_lo = stationary_angle_w_lo_;
+  const double w_hi = (stationary_angle_w_hi_ > w_lo + 1e-3) ? stationary_angle_w_hi_ : (w_lo + 1.0);
+  const double span = w_hi - w_lo;
+  if (!(std::isfinite(span) && span > 0.0)) return spin_angle;
+  const double alpha = std::clamp((abs_w - w_lo) / span, 0.0, 1.0);
+  return stat_angle + alpha * (spin_angle - stat_angle);
+}
+
 float Planner::recommend_fire_rate_hz(
   double p_hit, double eff_thresh, bool plate_switched, bool is_outpost) const
 {
@@ -628,15 +662,16 @@ bool Planner::check_ballistic_hit(
   }
 
   const Eigen::Vector3d segs[2][2] = {{p_lo, p_mid}, {p_mid, p_hi}};
-  const double cos_max_inc = std::cos(is_outpost ? outpost_max_fire_angle_ : max_fire_angle_);
+  const double cos_max_inc =
+    std::cos(effective_max_fire_angle(hit_target.ekf_x()[7], is_outpost));
   const double prob_thresh = fire_prob_thresh_.load(std::memory_order_relaxed);
   const bool use_prob = (prob_thresh > 1e-6);
 
   // Layer 2 物理不确定度参数：融合弹道实测散布 + EKF 协方差 + 发弹延迟抖动
-  constexpr double BULLET_RADIUS = 0.0085;  // 17mm 弹丸半径 (m)
-  constexpr double SIGMA_MIN = 0.005;       // 5 mm 最小数值保护
-  const double eff_half_w = half_w + BULLET_RADIUS;
-  const double eff_half_h = half_h + BULLET_RADIUS;
+  const double bullet_radius = bullet_radius_;  // 默认 17mm (0.0085m)，42mm 通过 YAML 设为 0.021m
+  constexpr double SIGMA_MIN = 0.005;           // 5 mm 最小数值保护
+  const double eff_half_w = half_w + bullet_radius;
+  const double eff_half_h = half_h + bullet_radius;
   const double gun_sy = gun_sigma_yaw_rad_.load(std::memory_order_relaxed);
   const double gun_sp = gun_sigma_pitch_rad_.load(std::memory_order_relaxed);
 
@@ -938,33 +973,8 @@ bool Planner::check_ballistic_hit(
     }
   }
 
-  auto eval_final_prob = [&](
-                           double p_phys, double y_n, double z_n, double cos_i, double dist_m,
-                           double sy_m, double sz_m, double & out_delta) -> double {
-    out_delta = 0.0;
-    // Layer 3 MLP 针对四板移动/跑打步兵训练，前哨站为静止三板匀速目标，直接使用精准的 Layer 2 P_phys
-    if (is_outpost || !use_fire_mlp_.load(std::memory_order_relaxed) || !fire_mlp_.has_weights()) {
-      return p_phys;
-    }
-    const double xy_r = std::max(1e-3, std::hypot(x[0], x[2]));
-    const double v_tan = std::abs(-x[2] * x[1] + x[0] * x[3]) / xy_r;
-    const double sig_pos =
-      (P.rows() >= 9 && P.cols() >= 9) ? std::sqrt(std::max(0.0, P(0, 0) + P(2, 2) + P(4, 4))) : 0.0;
-    const auto feat = FireResidualMLP::extract_features(
-      y_n, z_n, cos_i, dist_m, fly_time, hit_target.armor_type == ArmorType::big, x[7], v_tan,
-      active_self_motion_.vel.norm(), active_self_motion_.roll, sig_phase, sig_pos, sy_m, sz_m);
-    out_delta = fire_mlp_.predict_delta_logit(feat);
-    return FireResidualMLP::combine_prob(p_phys, out_delta);
-  };
-
   if (use_prob) {
-    double delta = 0.0;
-    const double p_hit =
-      has_near_hit
-        ? eval_final_prob(
-            best_p_phys, near_y_norm, near_z_norm, near_cos_inc, near_dist, best_sig_y, best_sig_z,
-            delta)
-        : 0.0;
+    const double p_hit = has_near_hit ? best_p_phys : 0.0;
     const double eff_thresh =
       has_near_hit ? effective_fire_thresh(near_dist, is_outpost) : prob_thresh;
     if (out_diag && has_near_hit) {
@@ -974,7 +984,7 @@ bool Planner::check_ballistic_hit(
       out_diag->cos_inc = near_cos_inc;
       out_diag->dist = near_dist;
       out_diag->p_phys = best_p_phys;
-      out_diag->delta_logit = delta;
+      out_diag->delta_logit = 0.0;
       out_diag->p_hit = p_hit;
       out_diag->eff_thresh = eff_thresh;
       out_diag->hit_plate_id = near_plate_id;
@@ -1009,18 +1019,14 @@ bool Planner::check_ballistic_hit(
 
   if (margin_hit) {
     if (out_diag) {
-      double delta = 0.0;
-      const double p_hit = eval_final_prob(
-        margin_p_phys, margin_y_norm, margin_z_norm, margin_cos_inc, margin_dist, margin_sig_y,
-        margin_sig_z, delta);
       out_diag->valid = true;
       out_diag->hit_y_norm = margin_y_norm;
       out_diag->hit_z_norm = margin_z_norm;
       out_diag->cos_inc = margin_cos_inc;
       out_diag->dist = margin_dist;
       out_diag->p_phys = margin_p_phys;
-      out_diag->delta_logit = delta;
-      out_diag->p_hit = p_hit;
+      out_diag->delta_logit = 0.0;
+      out_diag->p_hit = margin_p_phys;
       out_diag->hit_plate_id = margin_plate_id;
       out_diag->sigma_y_m = margin_sig_y;
       out_diag->sigma_y_ekf_m = margin_sig_y_ekf;
@@ -1029,18 +1035,14 @@ bool Planner::check_ballistic_hit(
     return true;
   }
   if (out_diag && has_near_hit) {
-    double delta = 0.0;
-    const double p_hit = eval_final_prob(
-      best_p_phys, near_y_norm, near_z_norm, near_cos_inc, near_dist, best_sig_y, best_sig_z,
-      delta);
     out_diag->valid = true;
     out_diag->hit_y_norm = near_y_norm;
     out_diag->hit_z_norm = near_z_norm;
     out_diag->cos_inc = near_cos_inc;
     out_diag->dist = near_dist;
     out_diag->p_phys = best_p_phys;
-    out_diag->delta_logit = delta;
-    out_diag->p_hit = p_hit;
+    out_diag->delta_logit = 0.0;
+    out_diag->p_hit = best_p_phys;
     out_diag->sigma_y_m = best_sig_y;
     out_diag->sigma_y_ekf_m = best_sig_y_ekf;
     out_diag->sigma_z_m = best_sig_z;
@@ -1113,8 +1115,8 @@ Plan Planner::plan_impl(
   active_self_motion_ = self_motion;
 
   // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 30) {
-    bullet_speed = 22;
+  if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 30.0) {
+    bullet_speed = default_bullet_speed_;
   }
 
   // 不可变锚点：优先使用原始观测快照 target_obs，使所有未来预测严格按累计偏移单次求值（避免绕过非自治谐波预测器）
@@ -1676,7 +1678,7 @@ Plan Planner::plan_impl(
     } else {
       const bool is_outpost = (hit_now.name == ArmorName::outpost);
       const double cos_max_inc =
-        std::cos(is_outpost ? outpost_max_fire_angle_ : max_fire_angle_);
+        std::cos(effective_max_fire_angle(hit_now.ekf_x()[7], is_outpost));
       const bool blocked_or_steep = !plan.diag.valid || (plan.diag.cos_inc < cos_max_inc);
       plan.fire = !blocked_or_steep && ((plan_err < fire_thresh_) || ballistic_ok);
     }
@@ -1746,7 +1748,7 @@ Plan Planner::plan_impl(
       const bool use_prob = (fire_prob_thresh_.load(std::memory_order_relaxed) > 1e-6);
       const bool is_outpost = (hit_now.name == ArmorName::outpost);
       const double cos_max_inc =
-        std::cos(is_outpost ? outpost_max_fire_angle_ : max_fire_angle_);
+        std::cos(effective_max_fire_angle(hit_now.ekf_x()[7], is_outpost));
       const double y_off = yaw_offset_.load(std::memory_order_relaxed);
       const double p_off = pitch_offset_.load(std::memory_order_relaxed);
       const double cr = std::cos(active_self_motion_.roll);

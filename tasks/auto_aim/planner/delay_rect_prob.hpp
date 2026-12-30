@@ -49,6 +49,7 @@ inline double normal_primitive(double x) noexcept
 // 计算 G(x; 0, sigma, D) = P(sigma*Z + U(-D,D) <= x)，要求 x <= 0, sigma > 0, D >= 0
 inline double uniform_gaussian_left_cdf(double x, double sigma, double D) noexcept
 {
+  if (x == 0.0) return 0.5;
   if (D <= 0.0) return normal_cdf(x / sigma);
   if (sigma <= 0.0) return std::clamp((x + D) / (2.0 * D), 0.0, 0.5);
 
@@ -259,7 +260,7 @@ inline double probability_shear(const RectProblem & p) noexcept
   const double xmax = std::min(kTruncSigma, (extent - m.mu_t) / m.sigma_t);
   if (!(xmin < xmax)) return 0.0;
 
-  std::array<double, 8> cut{};
+  std::array<double, 12> cut{};
   std::size_t count = 0;
   cut[count++] = xmin;
   cut[count++] = xmax;
@@ -270,11 +271,20 @@ inline double probability_shear(const RectProblem & p) noexcept
       if (x > xmin && x < xmax) cut[count++] = x;
     }
   }
-  // 高相关近奇异时，条件 CDF 在 mean(x) = ±h_y 处形成陡峭阶跃，加入断点消除 GL7 积分跳变
-  if (m.D == 0.0 && std::abs(m.mean_slope) > 1e-12) {
-    for (int sy : {-1, 1}) {
-      const double x = (sy * m.h_y - m.mu_y) / m.mean_slope;
-      if (x > xmin && x < xmax) cut[count++] = x;
+  // 高相关近奇异时，条件 CDF 在 mean(x) = ±h_y (±D) 处形成陡峭阶跃/斜坡转折，加入断点消除 GL7 积分跳变
+  if (std::abs(m.mean_slope) > 1e-12) {
+    if (m.D == 0.0) {
+      for (int sy : {-1, 1}) {
+        const double x = (sy * m.h_y - m.mu_y) / m.mean_slope;
+        if (x > xmin && x < xmax) cut[count++] = x;
+      }
+    } else {
+      for (int sy : {-1, 1}) {
+        for (int sd : {-1, 1}) {
+          const double x = (sy * m.h_y + sd * m.D - m.mu_y) / m.mean_slope;
+          if (x > xmin && x < xmax && count < cut.size()) cut[count++] = x;
+        }
+      }
     }
   }
   for (std::size_t i = 1; i < count; ++i) {
