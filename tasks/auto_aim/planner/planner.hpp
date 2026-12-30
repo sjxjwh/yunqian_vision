@@ -152,7 +152,8 @@ public:
   Plan plan(
     Target target, double bullet_speed,
     std::optional<Eigen::Vector2d> gimbal_yp = std::nullopt,
-    const SelfMotion & self_motion = SelfMotion{});
+    const SelfMotion & self_motion = SelfMotion{},
+    std::optional<std::int64_t> sim_now_us = std::nullopt);
   Plan plan(
     std::optional<Target> target, double bullet_speed,
     std::optional<Eigen::Vector2d> gimbal_yp = std::nullopt, double frame_age_s = 0.0,
@@ -382,7 +383,8 @@ private:
 
   Plan plan_impl(
     Target target, double bullet_speed, std::optional<Eigen::Vector2d> gimbal_yp,
-    const SelfMotion & self_motion, const std::optional<Target> & target_obs, double obs_to_now);
+    const SelfMotion & self_motion, const std::optional<Target> & target_obs, double obs_to_now,
+    std::optional<std::int64_t> sim_now_us = std::nullopt);
 
   Eigen::Vector3d muzzle_offset_in_world(double yaw, double pitch, double roll) const;
   bool check_ballistic_hit(
@@ -393,7 +395,8 @@ private:
   Eigen::Matrix<double, 2, 1> aim_with_hyst(
     const Target & target, double bullet_speed, int & plate_id_io);
   Trajectory get_trajectory(
-    const Target & anchor, double base_offset, double fly_time, double yaw0, double bullet_speed);
+    const Target & anchor, double base_offset, double fly_time, double yaw0, double bullet_speed,
+    bool future_only = false);
 };
 
 }  // namespace auto_aim

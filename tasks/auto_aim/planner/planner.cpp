@@ -1105,16 +1105,30 @@ void warm_start_axis(
 
 Plan Planner::plan(
   Target target, double bullet_speed, std::optional<Eigen::Vector2d> gimbal_yp,
-  const SelfMotion & self_motion)
+  const SelfMotion & self_motion, std::optional<std::int64_t> sim_now_us)
 {
-  return plan_impl(std::move(target), bullet_speed, gimbal_yp, self_motion, std::nullopt, 0.0);
+  return plan_impl(
+    std::move(target), bullet_speed, gimbal_yp, self_motion, std::nullopt, 0.0, sim_now_us);
 }
 
 Plan Planner::plan_impl(
   Target target, double bullet_speed, std::optional<Eigen::Vector2d> gimbal_yp,
-  const SelfMotion & self_motion, const std::optional<Target> & target_obs, double obs_to_now)
+  const SelfMotion & self_motion, const std::optional<Target> & target_obs, double obs_to_now,
+  std::optional<std::int64_t> sim_now_us)
 {
   active_self_motion_ = self_motion;
+
+  // 统一时间域：入口处仅解析一次，避免离线仿真混用宿主机 steady_clock（且避免 value_or 提前求值）
+  std::chrono::steady_clock::time_point frame_now_t;
+  std::int64_t plan_now_us = 0;
+  if (sim_now_us.has_value()) {
+    plan_now_us = *sim_now_us;
+    frame_now_t = std::chrono::steady_clock::time_point(std::chrono::microseconds(plan_now_us));
+  } else {
+    frame_now_t = std::chrono::steady_clock::now();
+    plan_now_us = static_cast<std::int64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(frame_now_t.time_since_epoch()).count());
+  }
 
   // 0. Check bullet speed
   if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 30.0) {
@@ -1174,24 +1188,6 @@ Plan Planner::plan_impl(
     target_center.shift_position(-base_disp(base_offset));
   }
 
-  // 2. Get trajectory（从不可变快照按累计偏移构造，彻底打通谐波/Singer 预测窗口）
-  double yaw0;
-  Trajectory traj;
-  try {
-    yaw0 = aim(target_center, bullet_speed)(0);
-    traj = get_trajectory(anchor, base_offset, fly_time, yaw0, bullet_speed);
-  } catch (const std::exception & e) {
-    tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
-    active_delay_time_ = 0.0;
-    return {false};
-  }
-
-  const auto solve_now_t = std::chrono::steady_clock::now();
-  const bool can_warm =
-    has_prev_solve_ &&
-    std::chrono::duration<double>(solve_now_t - prev_solve_t_).count() < 0.05;
-  const double pitch0 = traj(2, HALF_HORIZON);
-
   // P0-4.1：带跨帧参考状态继承的因果滚动时域 MPC（默认开启，可用 PLANNER_CAUSAL_MPC=0 回退双边模式做 A/B）
   static const bool kCausalMpc = []() {
     if (const char * v = std::getenv("PLANNER_CAUSAL_MPC"); v && *v) {
@@ -1199,8 +1195,36 @@ Plan Planner::plan_impl(
     }
     return true;
   }();
+  // 因果 MPC 下默认将 get_trajectory 全部 100 个采样点前移至未来 [0, +0.99s]（零额外算力开销，消除 +0.50s 切线外推）
+  static const bool kFutureOnlyTraj = []() {
+    if (const char * v = std::getenv("PLANNER_FUTURE_ONLY_TRAJ"); v && *v) {
+      return std::atoi(v) != 0;
+    }
+    return true;
+  }();
   const bool use_causal_yaw = kCausalMpc && !use_yaw_plant_;
   const bool use_causal_pitch = kCausalMpc && !use_pitch_plant_;
+  const bool future_only_traj = kFutureOnlyTraj && use_causal_yaw && use_causal_pitch;
+  const int traj_origin = future_only_traj ? 0 : HALF_HORIZON;
+
+  // 2. Get trajectory（从不可变快照按累计偏移构造，彻底打通谐波/Singer 预测窗口）
+  double yaw0;
+  Trajectory traj;
+  try {
+    yaw0 = aim(target_center, bullet_speed)(0);
+    traj = get_trajectory(anchor, base_offset, fly_time, yaw0, bullet_speed, future_only_traj);
+  } catch (const std::exception & e) {
+    tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
+    active_delay_time_ = 0.0;
+    return {false};
+  }
+
+  const auto solve_now_t = frame_now_t;
+  const bool can_warm =
+    has_prev_solve_ &&
+    std::chrono::duration<double>(solve_now_t - prev_solve_t_).count() < 0.05;
+  const double pitch0 = traj(2, traj_origin);
+
   const auto ref_epoch = target_obs.has_value() ? solve_now_t : target.timestamp();
   double ref_dt = 0.0;
   bool ref_cont = false;
@@ -1208,15 +1232,15 @@ Plan Planner::plan_impl(
     ref_dt = std::chrono::duration<double>(ref_epoch - prev_ref_t_).count();
     if (ref_dt > 1e-4 && ref_dt <= 0.08) ref_cont = true;
   }
-  double p0_yaw_abs = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
-  double v0_yaw = traj(1, HALF_HORIZON);
+  double p0_yaw_abs = tools::limit_rad(traj(0, traj_origin) + yaw0);
+  double v0_yaw = traj(1, traj_origin);
   if (use_causal_yaw && ref_cont) {
     p0_yaw_abs = tools::limit_rad(
       prev_ref_yaw_ + prev_ref_yaw_vel_ * ref_dt + 0.5 * prev_ref_yaw_acc_ * ref_dt * ref_dt);
     v0_yaw = std::clamp(prev_ref_yaw_vel_ + prev_ref_yaw_acc_ * ref_dt, -20.0, 20.0);
   }
-  double p0_pitch_abs = traj(2, HALF_HORIZON);
-  double v0_pitch = traj(3, HALF_HORIZON);
+  double p0_pitch_abs = traj(2, traj_origin);
+  double v0_pitch = traj(3, traj_origin);
   if (use_causal_pitch && ref_cont) {
     p0_pitch_abs =
       prev_ref_pitch_ + prev_ref_pitch_vel_ * ref_dt + 0.5 * prev_ref_pitch_acc_ * ref_dt * ref_dt;
@@ -1240,16 +1264,21 @@ Plan Planner::plan_impl(
     Eigen::Matrix<double, 2, HORIZON> xref_norm;
     Eigen::Vector2d x0_norm;
     if (use_causal_yaw) {
-      for (int k = 0; k < HALF_HORIZON; ++k) {
-        xref_norm(0, k) = traj(0, HALF_HORIZON + k) / kPosScale;
-        xref_norm(1, k) = traj(1, HALF_HORIZON + k) / kVelScale;
+      if (future_only_traj) {
+        xref_norm.row(0) = traj.row(0) / kPosScale;
+        xref_norm.row(1) = traj.row(1) / kVelScale;
+      } else {
+        for (int k = 0; k < HALF_HORIZON; ++k) {
+          xref_norm(0, k) = traj(0, HALF_HORIZON + k) / kPosScale;
+          xref_norm(1, k) = traj(1, HALF_HORIZON + k) / kVelScale;
+        }
+        for (int k = HALF_HORIZON; k < HORIZON; ++k) {
+          const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
+          xref_norm(0, k) = (traj(0, HORIZON - 1) + traj(1, HORIZON - 1) * dt_tail) / kPosScale;
+          xref_norm(1, k) = traj(1, HORIZON - 1) / kVelScale;
+        }
       }
-      for (int k = HALF_HORIZON; k < HORIZON; ++k) {
-        const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
-        xref_norm(0, k) = (traj(0, HORIZON - 1) + traj(1, HORIZON - 1) * dt_tail) / kPosScale;
-        xref_norm(1, k) = traj(1, HORIZON - 1) / kVelScale;
-      }
-      const double yaw_ref0 = traj(0, HALF_HORIZON);
+      const double yaw_ref0 = traj(0, traj_origin);
       const double p0_yaw_rel = yaw_ref0 + tools::limit_rad(p0_yaw_abs - (yaw0 + yaw_ref0));
       x0_norm << p0_yaw_rel / kPosScale, v0_yaw / kVelScale;
     } else {
@@ -1372,14 +1401,19 @@ Plan Planner::plan_impl(
     Eigen::Matrix<double, 2, HORIZON> xref_norm;
     Eigen::Vector2d x0_norm;
     if (use_causal_pitch) {
-      for (int k = 0; k < HALF_HORIZON; ++k) {
-        xref_norm(0, k) = (traj(2, HALF_HORIZON + k) - pitch0) / kPosScale;
-        xref_norm(1, k) = traj(3, HALF_HORIZON + k) / kVelScale;
-      }
-      for (int k = HALF_HORIZON; k < HORIZON; ++k) {
-        const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
-        xref_norm(0, k) = ((traj(2, HORIZON - 1) - pitch0) + traj(3, HORIZON - 1) * dt_tail) / kPosScale;
-        xref_norm(1, k) = traj(3, HORIZON - 1) / kVelScale;
+      if (future_only_traj) {
+        xref_norm.row(0) = (traj.row(2).array() - pitch0) / kPosScale;
+        xref_norm.row(1) = traj.row(3) / kVelScale;
+      } else {
+        for (int k = 0; k < HALF_HORIZON; ++k) {
+          xref_norm(0, k) = (traj(2, HALF_HORIZON + k) - pitch0) / kPosScale;
+          xref_norm(1, k) = traj(3, HALF_HORIZON + k) / kVelScale;
+        }
+        for (int k = HALF_HORIZON; k < HORIZON; ++k) {
+          const double dt_tail = (k - (HALF_HORIZON - 1)) * DT;
+          xref_norm(0, k) = ((traj(2, HORIZON - 1) - pitch0) + traj(3, HORIZON - 1) * dt_tail) / kPosScale;
+          xref_norm(1, k) = traj(3, HORIZON - 1) / kVelScale;
+        }
       }
       x0_norm << (p0_pitch_abs - pitch0) / kPosScale, v0_pitch / kVelScale;
     } else {
@@ -1402,8 +1436,8 @@ Plan Planner::plan_impl(
   Plan plan;
   plan.control = true;
 
-  plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
-  plan.target_pitch = traj(2, HALF_HORIZON);
+  plan.target_yaw = tools::limit_rad(traj(0, traj_origin) + yaw0);
+  plan.target_pitch = traj(2, traj_origin);
 
   if (use_causal_yaw) {
     plan.yaw = static_cast<float>(p0_yaw_abs);
@@ -1447,16 +1481,13 @@ Plan Planner::plan_impl(
 
   const int delay_steps =
     std::clamp(static_cast<int>(std::lround(active_delay_time_ / DT)), 0, HALF_HORIZON - 1);
-  const int now_idx = HALF_HORIZON - delay_steps;
+  const int now_idx = future_only_traj ? 0 : (HALF_HORIZON - delay_steps);
   const double now_aim_yaw = tools::limit_rad(traj(0, now_idx) + yaw0);
   const double now_aim_pitch = traj(2, now_idx);
   plan.ref_yaw = static_cast<float>(now_aim_yaw);
   plan.ref_pitch = static_cast<float>(now_aim_pitch);
 
   // 查询当前周期应使用的前瞻延迟：未启用三态锁存时恒等于标量 fire_latency_s_
-  const auto plan_now_t = std::chrono::steady_clock::now();
-  const auto plan_now_us = static_cast<std::int64_t>(
-    std::chrono::duration_cast<std::chrono::microseconds>(plan_now_t.time_since_epoch()).count());
   const double eff_fire_latency_s =
     latency_sup_.enabled() ? latency_sup_.eval_delay_s(plan_now_us) : fire_latency_s_;
 
@@ -1465,14 +1496,25 @@ Plan Planner::plan_impl(
   //   mode=1: 实测锚定 + 纯 Hermite 相对位移 q_meas + (q_H(tau) - q_H(0))
   //   mode=2: Hermite 绝对轨迹 + 初始跟踪误差指数衰减 q_H(tau) + exp(-tau / 0.030) * e0（默认，独立姿态 RMSE 降 39%~50%）
   //   mode=3: 自适应混合（<=30ms 纯相对位移，>=55ms 过渡至 LQI 误差指数衰减）
+  //   mode=4: Astra A+ 收缩型二阶欠阻尼响应（默认，以 mode=2 为先验，叠加 lambda * [(a-g)*e0 + b*ev0]）
+  //   mode=5: 纯二阶位置系数 a(tau) = exp(-zeta*wn*tau)*(cos(wd*tau) + alpha*t*sinc(wd*tau))（无需测速，零噪声风险）
   static const int kHermiteLatencyMode = [] {
     const char * e = std::getenv("PLANNER_HERMITE_LATENCY");
-    if (!e) return 2;
+    if (!e) return 4;
     if (e[0] == '0' || e[0] == 'f' || e[0] == 'F') return 0;
     if (e[0] == '1') return 1;
+    if (e[0] == '2') return 2;
     if (e[0] == '3') return 3;
-    return 2;
+    if (e[0] == '5') return 5;
+    return 4;
   }();
+  auto hermite_sinc = [](double x) -> double {
+    if (std::abs(x) < 1e-4) {
+      const double x2 = x * x;
+      return 1.0 - x2 / 6.0 + x2 * x2 / 120.0;
+    }
+    return std::sin(x) / x;
+  };
   auto hermite_eval = [&](const auto & x_mat, int k_now, int k_last, double pos_scale,
                           double vel_scale, double pos_offset, double tau,
                           bool wrap_angle) -> std::optional<double> {
@@ -1541,26 +1583,68 @@ Plan Planner::plan_impl(
       } else if (kHermiteLatencyMode == 3) {
         const double blend = std::clamp((tau - 0.030) / 0.025, 0.0, 1.0);
         decay = (1.0 - blend) + blend * std::exp(-tau / 0.030);
+      } else if (kHermiteLatencyMode == 4 || kHermiteLatencyMode == 5) {
+        decay = std::exp(-tau / 0.030);
       }
       if (!std::isfinite(decay)) {
         out_yaw = fallback_yaw;
         out_pitch = fallback_pitch;
         return;
       }
+      auto apply_axis = [&](const std::optional<double> & q0, const std::optional<double> & qt,
+                            double q_meas, double w_meas, double w_h0, double fallback,
+                            bool wrap_angle, double wn, double zeta) -> double {
+        if (!(q0.has_value() && qt.has_value())) return fallback;
+        const double e0 = wrap_angle ? tools::limit_rad(q_meas - *q0) : (q_meas - *q0);
+        if (!std::isfinite(e0)) return fallback;
+        const double baseline = *qt + decay * e0;
+        if (!std::isfinite(baseline)) return fallback;
+        if (kHermiteLatencyMode == 4 || kHermiteLatencyMode == 5) {
+          const double kAlpha = zeta * wn;
+          const double wd = wn * std::sqrt(1.0 - zeta * zeta);
+          const double env = std::exp(-kAlpha * tau);
+          const double u = wd * tau;
+          const double S = tau * hermite_sinc(u);
+          const double a = env * (std::cos(u) + kAlpha * S);
+          const double b = env * S;
+          const double g = decay;
+          double corr = (a - g) * e0;
+          double lambda = 1.0;
+          if (kHermiteLatencyMode == 4) {
+            // 默认收缩系数 lambda = 0.77（Astra 残差投影 tau=26ms 最优值 +0.773）；无可靠测速时严格回退 MODE=2
+            static const double kLambda = [] {
+              const char * e = std::getenv("PLANNER_APLUS_LAMBDA");
+              if (!e || !*e) return 0.77;
+              const double v = std::atof(e);
+              return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.77;
+            }();
+            if (!has_prev_gimbal_ || !std::isfinite(w_meas) || !std::isfinite(w_h0)) {
+              return wrap_angle ? tools::limit_rad(baseline) : baseline;
+            }
+            const double ev0 = w_meas - w_h0;
+            if (!std::isfinite(ev0)) return wrap_angle ? tools::limit_rad(baseline) : baseline;
+            corr = (a - g) * e0 + b * ev0;
+            lambda = kLambda;
+          }
+          const double cand = baseline + lambda * corr;
+          if (std::isfinite(cand)) return wrap_angle ? tools::limit_rad(cand) : cand;
+        }
+        return wrap_angle ? tools::limit_rad(baseline) : baseline;
+      };
+      const double w_h0_y =
+        (k_now_y >= 0 && k_now_y < yaw_solver_->work->x.cols())
+          ? (yaw_solver_->work->x(1, k_now_y) * y_vscale)
+          : 0.0;
+      const double w_h0_p =
+        (k_now_p >= 0 && k_now_p < pitch_solver_->work->x.cols())
+          ? (pitch_solver_->work->x(1, k_now_p) * p_vscale)
+          : 0.0;
       // 仅当起点与目标时刻均成功从同一参考轨迹插值时才施加残差补偿，杜绝 fallback 被重复补偿
-      if (q_y0.has_value() && q_yt.has_value()) {
-        const double cand_y =
-          tools::limit_rad(*q_yt + decay * tools::limit_rad((*gimbal_yp)[0] - *q_y0));
-        out_yaw = std::isfinite(cand_y) ? cand_y : fallback_yaw;
-      } else {
-        out_yaw = fallback_yaw;
-      }
-      if (q_p0.has_value() && q_pt.has_value()) {
-        const double cand_p = *q_pt + decay * ((*gimbal_yp)[1] - *q_p0);
-        out_pitch = std::isfinite(cand_p) ? cand_p : fallback_pitch;
-      } else {
-        out_pitch = fallback_pitch;
-      }
+      out_yaw = apply_axis(
+        q_y0, q_yt, (*gimbal_yp)[0], gimbal_vel_filt_[0], w_h0_y, fallback_yaw, true, 40.5, 0.81);
+      out_pitch = apply_axis(
+        q_p0, q_pt, (*gimbal_yp)[1], gimbal_vel_filt_[1], w_h0_p, fallback_pitch, false, 41.7,
+        0.85);
     } else {
       double lead_dy = std::clamp(gimbal_vel_filt_[0] * tau, -0.35, 0.35);
       double lead_dp = std::clamp(gimbal_vel_filt_[1] * tau, -0.20, 0.20);
@@ -1626,7 +1710,7 @@ Plan Planner::plan_impl(
 
   if (gimbal_yp.has_value()) {
     // 估计平滑云台角速度，外推 fire_latency_s_ 后的出膛时刻姿态（限幅防测噪放大）
-    const auto now_t = std::chrono::steady_clock::now();
+    const auto now_t = frame_now_t;
     if (has_prev_gimbal_) {
       const double g_dt = std::chrono::duration<double>(now_t - prev_gimbal_t_).count();
       if (g_dt > 1e-4 && g_dt < 0.1) {
@@ -1649,8 +1733,8 @@ Plan Planner::plan_impl(
       std::clamp(now_idx + static_cast<int>(std::lround(eff_fire_latency_s / DT)), 0, HORIZON - 1);
     const double sol_yaw_lat =
       use_causal_yaw
-        ? ((lat_idx >= HALF_HORIZON)
-             ? tools::limit_rad(yaw_solver_->work->x(0, lat_idx - HALF_HORIZON) * kPosScale + yaw0)
+        ? ((lat_idx >= traj_origin)
+             ? tools::limit_rad(yaw_solver_->work->x(0, lat_idx - traj_origin) * kPosScale + yaw0)
              : tools::limit_rad(traj(0, lat_idx) + yaw0))
         : tools::limit_rad(
             (use_yaw_plant_ ? yaw_solver_->work->x(0, lat_idx)
@@ -1658,8 +1742,8 @@ Plan Planner::plan_impl(
             yaw0);
     const double sol_pitch_lat =
       use_causal_pitch
-        ? ((lat_idx >= HALF_HORIZON)
-             ? (pitch0 + pitch_solver_->work->x(0, lat_idx - HALF_HORIZON) * kPosScale)
+        ? ((lat_idx >= traj_origin)
+             ? (pitch0 + pitch_solver_->work->x(0, lat_idx - traj_origin) * kPosScale)
              : traj(2, lat_idx))
         : (use_pitch_plant_ ? pitch_solver_->work->x(0, lat_idx)
                             : (pitch0 + pitch_solver_->work->x(0, lat_idx) * kPosScale));
@@ -1684,14 +1768,14 @@ Plan Planner::plan_impl(
     const int fire_idx = std::clamp(now_idx + shoot_offset_, 0, HORIZON - 1);
     const double yaw_sol_fire =
       use_causal_yaw
-        ? ((fire_idx >= HALF_HORIZON) ? (yaw_solver_->work->x(0, fire_idx - HALF_HORIZON) * kPosScale)
+        ? ((fire_idx >= traj_origin) ? (yaw_solver_->work->x(0, fire_idx - traj_origin) * kPosScale)
                                       : traj(0, fire_idx))
         : (use_yaw_plant_ ? yaw_solver_->work->x(0, fire_idx)
                           : (yaw_solver_->work->x(0, fire_idx) * kPosScale));
     const double pitch_sol_fire =
       use_causal_pitch
-        ? ((fire_idx >= HALF_HORIZON)
-             ? (pitch0 + pitch_solver_->work->x(0, fire_idx - HALF_HORIZON) * kPosScale)
+        ? ((fire_idx >= traj_origin)
+             ? (pitch0 + pitch_solver_->work->x(0, fire_idx - traj_origin) * kPosScale)
              : traj(2, fire_idx))
         : (use_pitch_plant_ ? pitch_solver_->work->x(0, fire_idx)
                             : (pitch0 + pitch_solver_->work->x(0, fire_idx) * kPosScale));
@@ -1700,14 +1784,14 @@ Plan Planner::plan_impl(
       traj(2, fire_idx) - pitch_sol_fire);
     const double yaw_sol_now =
       use_causal_yaw
-        ? ((now_idx >= HALF_HORIZON) ? (yaw_solver_->work->x(0, now_idx - HALF_HORIZON) * kPosScale)
+        ? ((now_idx >= traj_origin) ? (yaw_solver_->work->x(0, now_idx - traj_origin) * kPosScale)
                                      : traj(0, now_idx))
         : (use_yaw_plant_ ? yaw_solver_->work->x(0, now_idx)
                           : (yaw_solver_->work->x(0, now_idx) * kPosScale));
     const double pitch_sol_now =
       use_causal_pitch
-        ? ((now_idx >= HALF_HORIZON)
-             ? (pitch0 + pitch_solver_->work->x(0, now_idx - HALF_HORIZON) * kPosScale)
+        ? ((now_idx >= traj_origin)
+             ? (pitch0 + pitch_solver_->work->x(0, now_idx - traj_origin) * kPosScale)
              : traj(2, now_idx))
         : (use_pitch_plant_ ? pitch_solver_->work->x(0, now_idx)
                             : (pitch0 + pitch_solver_->work->x(0, now_idx) * kPosScale));
@@ -2121,11 +2205,13 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_sp
 }
 
 Trajectory Planner::get_trajectory(
-  const Target & anchor, double base_offset, double fly_time, double yaw0, double bullet_speed)
+  const Target & anchor, double base_offset, double fly_time, double yaw0, double bullet_speed,
+  bool future_only)
 {
   Trajectory traj;
   Eigen::Vector4d center_xyza = debug_xyza;
 
+  const int center_idx = future_only ? 0 : HALF_HORIZON;
   const int num_samples = HORIZON + 2;
   std::vector<Eigen::Matrix<double, 2, 1>> yp(num_samples);
   std::vector<int> pids(num_samples, -1);
@@ -2133,8 +2219,9 @@ Trajectory Planner::get_trajectory(
 
   // 每个节点均从不可变快照 anchor 按累计时间偏移独立求值，严格保持非自治谐波预测器语义一致；
   // 发射时刻云台原点偏移为 launch_k，飞行期间我方速度由 Trajectory3D 负责，绝不重复扣除。
+  // future_only=true（因果 MPC）时全部 100 个节点前移至 [0, +0.99s]，消除后半段切线匀速外推。
   for (int k = 0; k < num_samples; ++k) {
-    const double launch_k = base_offset + (k - (HALF_HORIZON + 1)) * DT;
+    const double launch_k = base_offset + (k - (center_idx + 1)) * DT;
     const double total_k = launch_k + fly_time;
     Target tk = anchor;
     if (std::abs(total_k) > 1e-9) tk.predict_mean_only(total_k);
@@ -2144,7 +2231,7 @@ Trajectory Planner::get_trajectory(
     }
     yp[k] = aim_with_hyst(tk, bullet_speed, roll_pid);
     pids[k] = roll_pid;
-    if (k == HALF_HORIZON + 1) center_xyza = debug_xyza;
+    if (k == center_idx + 1) center_xyza = debug_xyza;
   }
 
   for (int i = 0; i < HORIZON; ++i) {
@@ -2167,11 +2254,11 @@ Trajectory Planner::get_trajectory(
     traj.col(i) << tools::limit_rad(yp[k](0) - yaw0), yaw_vel, yp[k](1), pitch_vel;
   }
 
-  // 从窗口中心向两侧连续展开 yaw，避免跨 ±π 边界引入 2π 假跳变
-  for (int i = HALF_HORIZON + 1; i < HORIZON; ++i) {
+  // 从窗口原点向两侧连续展开 yaw，避免跨 ±π 边界引入 2π 假跳变
+  for (int i = center_idx + 1; i < HORIZON; ++i) {
     traj(0, i) = traj(0, i - 1) + tools::limit_rad(traj(0, i) - traj(0, i - 1));
   }
-  for (int i = HALF_HORIZON - 1; i >= 0; --i) {
+  for (int i = center_idx - 1; i >= 0; --i) {
     traj(0, i) = traj(0, i + 1) + tools::limit_rad(traj(0, i) - traj(0, i + 1));
   }
 

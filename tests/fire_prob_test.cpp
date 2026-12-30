@@ -352,7 +352,8 @@ int run_delay_bench(const std::string & cfg)
       const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
       auto_aim::SelfMotion sm;
       sm.muzzle_in_gimbal = muzzle_in_gimbal;
-      auto plan = planner.plan(est_target, bullet_speed, cur_yp, sm);
+      auto plan = planner.plan(
+        est_target, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
       gimbal_model.step(
         plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
       const bool active = (t_sec >= 0.4) && plan.control;
@@ -428,7 +429,7 @@ int run_pred_audit(const std::string & cfg)
   auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
 
   const char * mode_env = std::getenv("PLANNER_HERMITE_LATENCY");
-  const int mode = !mode_env ? 1 : std::atoi(mode_env);
+  const int mode = !mode_env ? 4 : std::atoi(mode_env);
   const double bullet_speed = 23.0;
   const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
   const double dt = 0.01;
@@ -454,6 +455,8 @@ int run_pred_audit(const std::string & cfg)
 
     std::vector<double> pred_yaw_hist(steps, 0.0);
     std::vector<double> actual_yaw_hist(steps, 0.0);
+    std::vector<double> e0_hist(steps, 0.0);
+    std::vector<double> ev0_hist(steps, 0.0);
     std::vector<bool> valid_hist(steps, false);
 
     for (int k = 0; k < steps; ++k) {
@@ -471,11 +474,15 @@ int run_pred_audit(const std::string & cfg)
       ekf.P(8, 8) = 0.008 * 0.008;
 
       const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      const Eigen::Vector2d cur_vyp = gimbal_model.state_vel_yp();
       actual_yaw_hist[k] = cur_yp[0];
       auto_aim::SelfMotion sm;
       sm.muzzle_in_gimbal = muzzle_in_gimbal;
-      auto plan = planner.plan(est_target, bullet_speed, cur_yp, sm);
+      auto plan = planner.plan(
+        est_target, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
       pred_yaw_hist[k] = plan.diag.pred_fire_yaw_world;
+      e0_hist[k] = tools::limit_rad(cur_yp[0] - plan.yaw);
+      ev0_hist[k] = cur_vyp[0] - plan.yaw_vel;
       valid_hist[k] = (t_sec >= 0.4) && plan.control && std::isfinite(plan.diag.pred_fire_yaw_world);
       gimbal_model.step(
         plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
@@ -483,6 +490,17 @@ int run_pred_audit(const std::string & cfg)
 
     std::vector<double> errs;
     std::vector<double> abs_errs;
+    std::vector<double> r2_vec, e0_vec, ev0_vec, D_vec;
+    constexpr double wn = 40.5;
+    constexpr double zeta = 0.81;
+    constexpr double alpha = zeta * wn;
+    const double wd = wn * std::sqrt(1.0 - zeta * zeta);
+    const double g_tau = std::exp(-tau_s / 0.030);
+    const double env_tau = std::exp(-alpha * tau_s);
+    const double s_tau = (tau_s > 1e-9) ? (std::sin(wd * tau_s) / wd) : 0.0;
+    const double a_tau = env_tau * (std::cos(wd * tau_s) + alpha * s_tau);
+    const double b_tau = env_tau * s_tau;
+
     const double r = tau_s / dt;
     const int k0 = static_cast<int>(std::floor(r));
     const double frac = r - static_cast<double>(k0);
@@ -497,9 +515,15 @@ int run_pred_audit(const std::string & cfg)
               actual_yaw_hist[idx0] +
               frac * tools::limit_rad(actual_yaw_hist[idx1] - actual_yaw_hist[idx0]))
           : actual_yaw_hist[idx0];
-      const double e_deg = tools::limit_rad(pred_yaw_hist[k] - y_true) * (180.0 / M_PI);
+      const double e_rad = tools::limit_rad(pred_yaw_hist[k] - y_true);
+      const double r2_rad = -e_rad;  // y_true - pred
+      const double e_deg = e_rad * (180.0 / M_PI);
       errs.push_back(e_deg);
       abs_errs.push_back(std::abs(e_deg));
+      r2_vec.push_back(r2_rad);
+      e0_vec.push_back(e0_hist[k]);
+      ev0_vec.push_back(ev0_hist[k]);
+      D_vec.push_back((a_tau - g_tau) * e0_hist[k] + b_tau * ev0_hist[k]);
     }
     if (errs.empty()) continue;
     double sum = 0.0, sum_abs = 0.0, sum_sq = 0.0;
@@ -512,9 +536,49 @@ int run_pred_audit(const std::string & cfg)
     std::sort(abs_errs.begin(), abs_errs.end());
     const double p95 = abs_errs[static_cast<size_t>(0.95 * (abs_errs.size() - 1))];
     const double p99 = abs_errs[static_cast<size_t>(0.99 * (abs_errs.size() - 1))];
+    const double rmse_deg = std::sqrt(sum_sq / n);
     std::printf(
       "  tau=%4.0fms (N=%4zu) | Bias=%+6.3f° | MAE=%6.3f° | RMSE=%6.3f° | P95=%6.3f° | P99=%6.3f°\n",
-      tau_ms, errs.size(), sum / n, sum_abs / n, std::sqrt(sum_sq / n), p95, p99);
+      tau_ms, errs.size(), sum / n, sum_abs / n, rmse_deg, p95, p99);
+
+    if (mode == 2 && tau_ms > 0.0) {
+      auto pearson = [](const std::vector<double> & x, const std::vector<double> & y) {
+        double mx = 0.0, my = 0.0;
+        for (size_t i = 0; i < x.size(); ++i) { mx += x[i]; my += y[i]; }
+        mx /= static_cast<double>(x.size());
+        my /= static_cast<double>(y.size());
+        double sxy = 0.0, sxx = 0.0, syy = 0.0;
+        for (size_t i = 0; i < x.size(); ++i) {
+          const double dx = x[i] - mx, dy = y[i] - my;
+          sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
+        }
+        return (sxx > 1e-18 && syy > 1e-18) ? (sxy / std::sqrt(sxx * syy)) : 0.0;
+      };
+      // 残差投影：r_2 ≈ lambda * D, D = (a-g)*e0 + b*ev0
+      double erD = 0.0, eDD = 0.0, err2 = 0.0;
+      double ee0 = 0.0, eev = 0.0, e0ev = 0.0;
+      for (size_t i = 0; i < r2_vec.size(); ++i) {
+        erD += r2_vec[i] * D_vec[i];
+        eDD += D_vec[i] * D_vec[i];
+        err2 += r2_vec[i] * r2_vec[i];
+        ee0 += e0_vec[i] * e0_vec[i];
+        eev += ev0_vec[i] * ev0_vec[i];
+        e0ev += e0_vec[i] * ev0_vec[i];
+      }
+      const double rho_re0 = pearson(r2_vec, e0_vec);
+      const double rho_rev = pearson(r2_vec, ev0_vec);
+      const double rho_e0ev = pearson(e0_vec, ev0_vec);
+      const double denom = std::sqrt(std::max(1e-12, (1.0 - rho_re0 * rho_re0) * (1.0 - rho_e0ev * rho_e0ev)));
+      const double partial_rev = (rho_rev - rho_re0 * rho_e0ev) / denom;
+      const double rho_u = (eDD > 1e-18 && err2 > 1e-18) ? (erD / std::sqrt(err2 * eDD)) : 0.0;
+      const double lambda_star = (eDD > 1e-18) ? (erD / eDD) : 0.0;
+      const double rmse_min_deg = rmse_deg * std::sqrt(std::max(0.0, 1.0 - rho_u * rho_u));
+      const double rms_e0_deg = std::sqrt(ee0 / n) * (180.0 / M_PI);
+      const double rms_ev_dps = std::sqrt(eev / n) * (180.0 / M_PI);
+      std::printf(
+        "     [Astra投影] rms(e0)=%.3f° rms(ev0)=%.1f°/s | Corr(r2,e0)=%+.3f Corr(r2,ev0|e0)=%+.3f | Corr_u(r2,D)=%+.3f lambda*=%+.3f -> RMSE_min=%.3f°\n",
+        rms_e0_deg, rms_ev_dps, rho_re0, partial_rev, rho_u, lambda_star, rmse_min_deg);
+    }
   }
   return 0;
 }

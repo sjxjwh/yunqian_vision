@@ -73,6 +73,7 @@ public:
   bool enabled() const { return cfg_.enabled; }
   bool initialized() const { return initialized_; }
   Eigen::Vector2d state_yp() const { return {yaw_st_.pos, -pitch_st_.pos}; }
+  Eigen::Vector2d state_vel_yp() const { return {yaw_st_.vel, -pitch_st_.vel}; }
   const SimGimbalModelConfig & config() const { return cfg_; }
 
   // 重置内部状态（与当前真实/仿真炮口姿态对齐，防止切换瞬间阶跃）
