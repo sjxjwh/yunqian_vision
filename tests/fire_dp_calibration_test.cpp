@@ -257,6 +257,171 @@ int main()
     if (!(nan_prob_ok && nan_dp_ok && cal_ok)) all_ok = false;
   }
 
+  // Step 4: Astra 折扣更新奖励续值 5 条不变量 + 周期 11 反例
+  std::printf("\n=== Step 4: Astra Renewal-DP 终端冷却续值不变量 ===\n");
+  {
+    std::mt19937 rng(20261230);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    bool inv1_zero_ok = true;
+    bool inv2_geom_ok = true;
+    bool inv3_shift_ok = true;
+    bool inv4_const_ok = true;
+    bool inv5_2d_ok = true;
+
+    // 1. 恒定收益解析解: V_j = v_term + (K - j) * r / D, Q_act - Q_wait = r / D
+    {
+      const double p_c = 0.85, lam = 0.25, r = p_c - lam;
+      for (int K : {1, 5, 10, 15, 20}) {
+        for (int D : {1, 3, 10, 15}) {
+          std::vector<double> seq(static_cast<std::size_t>(K), p_c);
+          fdp::ScheduleConfig cfg{};
+          cfg.shadow_price = lam;
+          cfg.p_floor = 0.0;
+          cfg.cooldown_steps = D;
+          cfg.survival_per_step = 1.0;
+          cfg.terminal_value = 1.25;
+          cfg.rho_per_step = r / static_cast<double>(D);
+          const auto res = fdp::solve_rolling_dp(seq.data(), seq.size(), cfg);
+          const double expected_v = cfg.terminal_value + static_cast<double>(K) * cfg.rho_per_step;
+          const double expected_adv = cfg.rho_per_step;
+          if (
+            std::abs(res.total_value - expected_v) > 1e-11 ||
+            std::abs(res.advantage - expected_adv) > 1e-11 || !res.fire_now)
+          {
+            inv4_const_ok = false;
+          }
+        }
+      }
+    }
+
+    // 2. 非零终值平移不变性 + 几何损失边界 + rho=0 退化 + 显式二维冷却状态 DP 等价性
+    for (int trial = 0; trial < 40; ++trial) {
+      const int K = 1 + (trial % 20);
+      const int D = 1 + ((trial * 3) % 14);
+      const double gammas[] = {1.0, 0.9999, 0.97, 0.85};
+      const double gamma = gammas[trial % 4];
+      const double lam = 0.4 * u01(rng);
+      const double p_floor = 0.3 * u01(rng);
+      const double rho = ((1.0 - lam) / D) * u01(rng);
+      const double v_term = 2.0 * u01(rng) - 1.0;
+      const double shift_c = 5.0 * u01(rng) - 2.5;
+      std::vector<double> seq(static_cast<std::size_t>(K));
+      for (int i = 0; i < K; ++i) seq[static_cast<std::size_t>(i)] = u01(rng);
+
+      // 显式二维参考 DP: V_j(c)
+      auto solve_2d = [&](double rho_in, double vt_in) {
+        std::vector<std::vector<double>> V2(
+          static_cast<std::size_t>(K + 1), std::vector<double>(static_cast<std::size_t>(D), 0.0));
+        for (int c = 0; c < D; ++c) {
+          V2[static_cast<std::size_t>(K)][static_cast<std::size_t>(c)] =
+            vt_in - rho_in * fdp::geometric_sum(gamma, static_cast<std::size_t>(c));
+        }
+        double q_act0 = -1e300, q_wait0 = 0.0;
+        for (int j = K - 1; j >= 0; --j) {
+          for (int c = 1; c < D; ++c) {
+            V2[static_cast<std::size_t>(j)][static_cast<std::size_t>(c)] =
+              gamma * V2[static_cast<std::size_t>(j + 1)][static_cast<std::size_t>(c - 1)];
+          }
+          const double vw = gamma * V2[static_cast<std::size_t>(j + 1)][0];
+          const bool feas = fdp::eligible_prob(seq[static_cast<std::size_t>(j)], p_floor);
+          const double va = feas
+            ? ((seq[static_cast<std::size_t>(j)] - lam) +
+               gamma * V2[static_cast<std::size_t>(j + 1)][static_cast<std::size_t>(D - 1)])
+            : -std::numeric_limits<double>::infinity();
+          V2[static_cast<std::size_t>(j)][0] = (feas && va >= vw) ? va : vw;
+          if (j == 0) {
+            q_act0 = va;
+            q_wait0 = vw;
+          }
+        }
+        return std::pair<double, double>{V2[0][0], q_act0 - q_wait0};
+      };
+
+      fdp::ScheduleConfig cfg{};
+      cfg.shadow_price = lam;
+      cfg.p_floor = p_floor;
+      cfg.cooldown_steps = D;
+      cfg.survival_per_step = gamma;
+      cfg.terminal_value = v_term;
+      cfg.rho_per_step = rho;
+      const auto r1 = fdp::solve_rolling_dp(seq.data(), seq.size(), cfg);
+      const auto ref = solve_2d(rho, v_term);
+      if (
+        !std::isfinite(r1.total_value) || std::abs(r1.total_value - ref.first) > 1e-10 ||
+        (std::isfinite(r1.advantage) && std::abs(r1.advantage - ref.second) > 1e-10))
+      {
+        inv5_2d_ok = false;
+      }
+
+      // rho=0 退化检查
+      cfg.rho_per_step = 0.0;
+      const auto r0 = fdp::solve_rolling_dp(seq.data(), seq.size(), cfg);
+      const auto ref0 = solve_2d(0.0, v_term);
+      if (std::abs(r0.total_value - ref0.first) > 1e-10) inv1_zero_ok = false;
+
+      // 终值平移不变性
+      cfg.rho_per_step = rho;
+      cfg.terminal_value = v_term + shift_c;
+      const auto r_shift = fdp::solve_rolling_dp(seq.data(), seq.size(), cfg);
+      const double expected_delta = std::pow(gamma, static_cast<double>(K)) * shift_c;
+      if (
+        std::abs((r_shift.total_value - r1.total_value) - expected_delta) > 1e-10 ||
+        (std::isfinite(r1.advantage) && std::abs(r_shift.advantage - r1.advantage) > 1e-10) ||
+        r_shift.fire_now != r1.fire_now)
+      {
+        inv3_shift_ok = false;
+      }
+    }
+
+    // 几何级数直接求和核对
+    for (double g : {1.0, 0.9999, 0.97, 0.85}) {
+      for (std::size_t h : {0u, 1u, 5u, 10u}) {
+        double direct = 0.0;
+        for (std::size_t i = 0; i < h; ++i) direct += std::pow(g, static_cast<double>(i));
+        if (std::abs(fdp::geometric_sum(g, h) - direct) > 1e-12) inv2_geom_ok = false;
+      }
+    }
+
+    // 周期 11 反例 (D=10, K=20, lam=0, p_floor=0)
+    auto run_p11 = [](double rho_in) {
+      int cd = 0, shots = 0;
+      double hits = 0.0;
+      constexpr int T = 2000;
+      for (int t = 0; t < T; ++t) {
+        if (cd > 0) {
+          --cd;
+          continue;
+        }
+        std::array<double, 20> p_seq{};
+        for (int k = 0; k < 20; ++k) p_seq[k] = (((t + k) % 11) == 0) ? 1.0 : 0.95;
+        fdp::ScheduleConfig cfg{};
+        cfg.shadow_price = 0.0;
+        cfg.p_floor = 0.0;
+        cfg.cooldown_steps = 10;
+        cfg.survival_per_step = 1.0;
+        cfg.rho_per_step = rho_in;
+        if (fdp::solve_rolling_dp(p_seq.data(), p_seq.size(), cfg).fire_now) {
+          ++shots;
+          hits += p_seq[0];
+          cd = 9;
+        }
+      }
+      return hits / (T * 0.01);
+    };
+    const double hps_old = run_p11(0.0);
+    const double hps_new = run_p11(0.09545);
+    const bool p11_ok = (hps_new > hps_old + 0.35);
+
+    std::printf(
+      "  [不变量] zero=%s geom=%s shift=%s const=%s equiv2d=%s | 周期11: old=%.3f/s new=%.3f/s (%s)\n",
+      inv1_zero_ok ? "OK" : "FAIL", inv2_geom_ok ? "OK" : "FAIL", inv3_shift_ok ? "OK" : "FAIL",
+      inv4_const_ok ? "OK" : "FAIL", inv5_2d_ok ? "OK" : "FAIL", hps_old, hps_new,
+      p11_ok ? "OK" : "FAIL");
+    if (!(inv1_zero_ok && inv2_geom_ok && inv3_shift_ok && inv4_const_ok && inv5_2d_ok && p11_ok)) {
+      all_ok = false;
+    }
+  }
+
   // 性能基准
   {
     std::array<double, 20> p_bench{};

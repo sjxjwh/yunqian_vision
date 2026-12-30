@@ -1161,6 +1161,185 @@ int main(int argc, char ** argv)
   if (argc > 1 && std::strcmp(argv[1], "--bench-scenarios") == 0) {
     return run_scenarios_bench(cfg);
   }
+  if (argc > 1 && std::strcmp(argv[1], "--audit-renewal") == 0) {
+    struct ScSpec
+    {
+      const char * name;
+      double dist_m, target_w, self_vy, roll_deg, gun_sig_deg;
+      double warm_ms, cold_ms, jitter_ms, uniform_ms;
+    };
+    const std::vector<ScSpec> specs = {
+      {"1.静止低速(3m,w=4)   ", 3.0, 4.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+      {"2.静止中速(3m,w=6)   ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+      {"3.静止高速(3m,w=8)   ", 3.0, 8.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+      {"4.横移跑打(3.2m,2m/s)", 3.2, 6.0, 2.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+      {"5.跑打滚转(3.2m,15°) ", 3.2, 7.0, 2.0, 15.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+      {"6.远距大散(5m,0.45°) ", 5.0, 6.0, 0.0, 0.0, 0.45, 26.0, -1.0, 5.0, 0.0},
+      {"7.高延迟(3m,80±15ms) ", 3.0, 6.0, 0.0, 0.0, 0.20, 80.0, -1.0, 15.0, 0.0},
+      {"8.冷热双态(26/79ms)  ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, 79.0, 10.0, 0.0},
+    };
+    struct RunRes
+    {
+      int hits = 0, resolved = 0;
+      double sum_p_fire = 0.0;
+      int n_fire = 0;
+      double last_pred_rmse_deg = 0.0;
+      double last_pred_bias_deg = 0.0;
+    };
+    auto eval_one = [&](const ScSpec & sc, bool use_dp, bool use_ren, bool use_pvar, uint32_t seed) -> RunRes {
+      auto_aim::Planner planner(cfg);
+      planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+      planner.set_gun_sigma_deg(sc.gun_sig_deg, sc.gun_sig_deg);
+      const double mean_s = (sc.warm_ms + 0.5 * sc.uniform_ms) * 1e-3;
+      planner.set_fire_latency(mean_s);
+      planner.set_fire_delay_jitter(sc.jitter_ms * 1e-3);
+      planner.set_fire_delay_uniform(sc.uniform_ms * 1e-3);
+      if (sc.cold_ms >= 0.0) {
+        planner.set_fire_cold_latency(sc.cold_ms * 1e-3, 0.120, 0.020);
+      }
+      if (use_dp) {
+        planner.set_fire_objective(auto_aim::FireObjective::Dps);
+        planner.set_fire_dp_use_renewal(use_ren);
+      }
+      planner.set_use_gimbal_pred_var(use_pvar);
+      auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+      gimbal_model.reset(0.0, 0.0, 0ULL);
+      io::SimDelayModelConfig dcfg{};
+      dcfg.enabled = true;
+      dcfg.fire_delay_ms = sc.warm_ms;
+      dcfg.fire_cold_delay_ms = sc.cold_ms;
+      dcfg.fire_cold_idle_ms = 120.0;
+      dcfg.fire_jitter_ms = sc.jitter_ms;
+      dcfg.fire_uniform_ms = sc.uniform_ms;
+      dcfg.seed = seed;
+      io::SimDelayModel delay_model(dcfg);
+      std::mt19937 rng(seed + 100);
+      std::normal_distribution<double> n01(0.0, 1.0);
+      std::uniform_real_distribution<double> u_phase(-M_PI, M_PI);
+      const double dir = (seed % 2 == 0) ? 1.0 : -1.0;
+      const double D2R = M_PI / 180.0;
+      const double bullet_speed = 23.0;
+      const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+      tools::SimMetrics gt_metrics(10.0, planner.air_k());
+      auto_aim::Target gt_target(sc.dist_m, dir * sc.target_w, 0.23, 0.03);
+      gt_target.name = auto_aim::ArmorName::three;
+      gt_target.armor_type = auto_aim::ArmorType::small;
+      const_cast<tools::ExtendedKalmanFilter &>(gt_target.ekf()).x[6] = u_phase(rng);
+      constexpr double kPosSig = 0.015, kZSig = 0.008, kPhiSig = 0.035, kWSig = 0.25;
+      const double dt = 0.01;
+      const double ar_a = std::exp(-dt / 0.15);
+      const double ar_b = std::sqrt(1.0 - ar_a * ar_a);
+      double ex = kPosSig * n01(rng), ey = kPosSig * n01(rng), ez = kZSig * n01(rng);
+      double ep = kPhiSig * n01(rng), ew = kWSig * n01(rng);
+      RunRes rr;
+      for (int k = 0; k < 1200; ++k) {
+        const double t_sec = k * dt;
+        const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+        const Eigen::Vector3d cur_v(0.0, sc.self_vy * std::cos(2.0 * M_PI * t_sec / 4.0), 0.0);
+        const Eigen::Vector3d cur_a(
+          0.0, -sc.self_vy * (2.0 * M_PI / 4.0) * std::sin(2.0 * M_PI * t_sec / 4.0), 0.0);
+        if (k > 0) {
+          gt_target.predict(dt, cur_v);
+          ex = ar_a * ex + ar_b * kPosSig * n01(rng);
+          ey = ar_a * ey + ar_b * kPosSig * n01(rng);
+          ez = ar_a * ez + ar_b * kZSig * n01(rng);
+          ep = ar_a * ep + ar_b * kPhiSig * n01(rng);
+          ew = ar_a * ew + ar_b * kWSig * n01(rng);
+        }
+        auto_aim::Target est = gt_target;
+        auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est.ekf());
+        ekf.x[0] += ex; ekf.x[2] += ey; ekf.x[4] += ez;
+        ekf.x[6] = tools::limit_rad(ekf.x[6] + ep); ekf.x[7] += ew;
+        ekf.P.setZero();
+        ekf.P(0, 0) = kPosSig * kPosSig; ekf.P(2, 2) = kPosSig * kPosSig;
+        ekf.P(4, 4) = kZSig * kZSig; ekf.P(6, 6) = kPhiSig * kPhiSig;
+        ekf.P(7, 7) = kWSig * kWSig; ekf.P(8, 8) = 0.008 * 0.008;
+        const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+        auto_aim::SelfMotion sm;
+        sm.vel = cur_v; sm.acc = cur_a; sm.roll = sc.roll_deg * D2R;
+        sm.muzzle_in_gimbal = muzzle_in_gimbal;
+        auto plan = planner.plan(est, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
+        gimbal_model.step(plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+        const bool active = (t_sec >= 0.4) && plan.control;
+        const bool raw_fire = active && plan.fire;
+        if (raw_fire && std::isfinite(plan.diag.p_hit)) {
+          rr.sum_p_fire += plan.diag.p_hit;
+          rr.n_fire++;
+        }
+        const bool delayed_fire = delay_model.step_fire(ts_ns, raw_fire);
+        const double sy = cur_yp[0] + sc.gun_sig_deg * D2R * n01(rng);
+        const double sp = cur_yp[1] + sc.gun_sig_deg * D2R * n01(rng);
+        std::vector<tools::SimArmorPlate> plates;
+        for (const auto & a : gt_target.armor_xyzayp_list()) {
+          tools::SimArmorPlate p;
+          p.center = a.head<3>(); p.yaw = a[3]; p.ring_roll = a[4]; p.ring_pitch = a[5];
+          p.mount_pitch = 15.0 * D2R; p.width = 0.135; p.height = 0.125;
+          plates.push_back(p);
+        }
+        const Eigen::Matrix3d R_g2w =
+          (Eigen::AngleAxisd(cur_yp[0], Eigen::Vector3d::UnitZ()) *
+           Eigen::AngleAxisd(cur_yp[1], Eigen::Vector3d::UnitY()) *
+           Eigen::AngleAxisd(sm.roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
+        auto snap = gt_metrics.update(
+          t_sec, Eigen::Vector3d(sy, sp, sm.roll), active, plan.ref_yaw, plan.ref_pitch,
+          delayed_fire, bullet_speed, plates, R_g2w * muzzle_in_gimbal, cur_v);
+        rr.hits = snap.hits; rr.resolved = snap.resolved;
+      }
+      rr.last_pred_rmse_deg = planner.gimbal_pred_rmse_yaw_deg();
+      rr.last_pred_bias_deg = planner.gimbal_pred_bias_yaw_deg();
+      return rr;
+    };
+    constexpr int kSeeds = 12;
+    constexpr double kDur = 11.6;
+    constexpr double kT95 = 2.201;  // t_{0.975, df=11}
+    std::printf("================ 配对种子审计 (kSeeds=%d x %.1fs, Dps: Ren+PredVar vs Ren vs rho=0) ================\n", kSeeds, kDur);
+    std::printf(
+      "%-20s | %-13s | %-13s | %-13s | %-17s | %-17s | %-11s | %s\n",
+      "工况", "rho=0", "Ren", "Ren+PredVar", "Δhps(PV-Ren)", "Δhit%(PV-Ren)", "Bias R/PV", "predRMSE/Bias");
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto & sc = specs[i];
+      std::vector<double> d_hps, d_hr;
+      double h0 = 0, n0 = 0, h1 = 0, n1 = 0, p1 = 0, nf1 = 0;
+      double h2 = 0, n2 = 0, p2 = 0, nf2 = 0, rmse_s = 0, bias_s = 0;
+      int pos_hps = 0, pos_hr = 0;
+      for (int s = 0; s < kSeeds; ++s) {
+        const uint32_t seed = 402700 + static_cast<uint32_t>(i * 100 + s);
+        const auto a0 = eval_one(sc, true, false, false, seed);
+        const auto a1 = eval_one(sc, true, true, false, seed);
+        const auto a2 = eval_one(sc, true, true, true, seed);
+        const double hps1 = a1.hits / kDur, hps2 = a2.hits / kDur;
+        const double hr1 = a1.resolved > 0 ? 100.0 * a1.hits / a1.resolved : 0.0;
+        const double hr2 = a2.resolved > 0 ? 100.0 * a2.hits / a2.resolved : 0.0;
+        d_hps.push_back(hps2 - hps1);
+        d_hr.push_back(hr2 - hr1);
+        if (hps2 > hps1) ++pos_hps;
+        if (hr2 > hr1) ++pos_hr;
+        h0 += a0.hits; n0 += a0.resolved;
+        h1 += a1.hits; n1 += a1.resolved; p1 += a1.sum_p_fire; nf1 += a1.n_fire;
+        h2 += a2.hits; n2 += a2.resolved; p2 += a2.sum_p_fire; nf2 += a2.n_fire;
+        rmse_s += a2.last_pred_rmse_deg; bias_s += a2.last_pred_bias_deg;
+      }
+      auto stats = [&](const std::vector<double> & v) {
+        double m = 0.0; for (double x : v) m += x; m /= v.size();
+        double s2 = 0.0; for (double x : v) s2 += (x - m) * (x - m);
+        const double se = std::sqrt(s2 / ((v.size() - 1) * v.size()));
+        return std::pair<double, double>{m, kT95 * se};
+      };
+      const auto sh = stats(d_hps);
+      const auto sr = stats(d_hr);
+      const double rate0 = n0 > 0 ? h0 / n0 : 0.0;
+      const double rate1 = n1 > 0 ? h1 / n1 : 0.0;
+      const double rate2 = n2 > 0 ? h2 / n2 : 0.0;
+      const double b1 = (nf1 > 0 ? p1 / nf1 : 0.0) - rate1;
+      const double b2 = (nf2 > 0 ? p2 / nf2 : 0.0) - rate2;
+      std::printf(
+        "%s | %5.1f%%/%4.2f | %5.1f%%/%4.2f | %5.1f%%/%4.2f | %+5.2f±%4.2f(%2d) | %+5.1f±%4.1f(%2d) | %+5.2f/%+5.2f | %4.2f°/%+4.2f°\n",
+        sc.name, 100.0 * rate0, h0 / (kSeeds * kDur), 100.0 * rate1, h1 / (kSeeds * kDur),
+        100.0 * rate2, h2 / (kSeeds * kDur), sh.first, sh.second, pos_hps,
+        sr.first, sr.second, pos_hr, b1, b2, rmse_s / kSeeds, bias_s / kSeeds);
+    }
+    return 0;
+  }
 
   const std::vector<Scenario> scenarios = {
     {"近距稳态(1.8m, sig=0.15°)", 1.8, 6.0, Eigen::Vector3d::Zero(), 0.0, false, 0.15, 0.015, 0.04, 0.004},

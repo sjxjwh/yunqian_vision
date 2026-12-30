@@ -315,6 +315,22 @@ public:
       (std::isfinite(p_floor) && p_floor >= 0.0) ? std::clamp(p_floor, 0.0, 1.0) : -1.0,
       std::memory_order_relaxed);
   }
+  void set_fire_dp_use_renewal(bool enable)
+  {
+    fire_dp_use_renewal_.store(enable, std::memory_order_relaxed);
+  }
+  void set_use_gimbal_pred_var(bool enable)
+  {
+    use_gimbal_pred_var_.store(enable, std::memory_order_relaxed);
+  }
+  double gimbal_pred_rmse_yaw_deg() const
+  {
+    return std::sqrt(std::max(0.0, gimbal_pred_mse_yaw_)) * 180.0 / M_PI;
+  }
+  double gimbal_pred_bias_yaw_deg() const
+  {
+    return gimbal_pred_bias_yaw_ * 180.0 / M_PI;
+  }
   double fire_shadow_price(double dist_m, bool is_outpost = false) const;
   double effective_fire_thresh(double dist_m, bool is_outpost = false) const;
   double effective_max_fire_angle(double target_w, bool is_outpost = false) const;
@@ -340,6 +356,23 @@ private:
   std::atomic<double> fire_dp_switch_on_cost_{0.0};  // DP 价值滞回 OFF->ON 切换成本
   std::atomic<double> fire_dp_switch_off_cost_{0.0}; // DP 价值滞回 ON->OFF 切换成本
   std::atomic<double> fire_dp_p_floor_{-1.0};        // DP 逐事件硬成功率下界（<0 回退 effective_fire_thresh）
+  std::atomic<bool> fire_dp_use_renewal_{true};      // 默认启用折扣更新奖励终端续值 rho_per_step（滑窗 D 拍均值 EMA）
+  std::array<double, fire_dp::kMaxHorizon> fire_dp_reward_hist_{};
+  std::size_t fire_dp_reward_head_ = 0;
+  int fire_dp_cd_left_ = 0;
+  double fire_dp_rho_ema_ = 0.0;
+  std::atomic<bool> use_gimbal_pred_var_{false};     // 在线延迟回环自标定执行器预测残差二阶矩
+  struct PredHistEntry
+  {
+    std::int64_t target_us = -1;
+    double yaw = 0.0;
+    double pitch = 0.0;
+  };
+  std::array<PredHistEntry, 32> gimbal_pred_hist_{};
+  std::size_t gimbal_pred_head_ = 0;
+  double gimbal_pred_bias_yaw_ = 0.0;
+  double gimbal_pred_mse_yaw_ = 0.0;
+  double gimbal_pred_mse_pitch_ = 0.0;
   std::atomic<int> fire_objective_{static_cast<int>(FireObjective::Dps)};
   std::atomic<int> fire_tactical_mode_{static_cast<int>(FireTacticalMode::Normal)};
   std::atomic<int> level_phase_{static_cast<int>(LevelPhase::Unknown)};

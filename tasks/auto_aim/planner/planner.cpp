@@ -278,6 +278,12 @@ Planner::Planner(const std::string & config_path)
       (std::isfinite(v) && v >= 0.0) ? std::clamp(v, 0.0, 1.0) : -1.0,
       std::memory_order_relaxed);
   }
+  if (yaml["fire_dp_use_renewal"]) {
+    fire_dp_use_renewal_.store(yaml["fire_dp_use_renewal"].as<bool>(), std::memory_order_relaxed);
+  }
+  if (yaml["use_gimbal_pred_var"]) {
+    use_gimbal_pred_var_.store(yaml["use_gimbal_pred_var"].as<bool>(), std::memory_order_relaxed);
+  }
   if (yaml["gun_sigma_yaw_deg"]) {
     gun_sigma_yaw_rad_.store(
       std::clamp(yaml["gun_sigma_yaw_deg"].as<double>(), 0.0, 5.0) * M_PI / 180.0,
@@ -818,12 +824,19 @@ bool Planner::check_ballistic_hit(
       Sigma_loc.noalias() +=
         (fire_delay_jitter_s_ * fire_delay_jitter_s_) * (j_tau * j_tau.transpose());
 
-      // 炮口随机散布 + 弹速抖动（0.35 m/s 重力下坠）
+      // 炮口随机散布 + 弹速抖动（0.35 m/s 重力下坠）+ 可选在线执行器预测残差二阶矩
       const double sig_y_gun = (plate_dist * gun_sy) / cos_safe;
       const double sig_z_gun = plate_dist * gun_sp;
       const double sig_z_v0 = (9.81 * fly_time * fly_time / std::max(10.0, bullet_speed)) * 0.35;
       Sigma_loc(0, 0) += sig_y_gun * sig_y_gun + SIGMA_MIN * SIGMA_MIN;
       Sigma_loc(1, 1) += sig_z_gun * sig_z_gun + sig_z_v0 * sig_z_v0 + SIGMA_MIN * SIGMA_MIN;
+      if (use_gimbal_pred_var_.load(std::memory_order_relaxed)) {
+        const double pmse_y = std::isfinite(gimbal_pred_mse_yaw_) ? std::max(0.0, gimbal_pred_mse_yaw_) : 0.0;
+        const double pmse_p = std::isfinite(gimbal_pred_mse_pitch_) ? std::max(0.0, gimbal_pred_mse_pitch_) : 0.0;
+        const double d_cos = plate_dist / cos_safe;
+        Sigma_loc(0, 0) += (d_cos * d_cos) * pmse_y;
+        Sigma_loc(1, 1) += (plate_dist * plate_dist) * pmse_p;
+      }
 
       // 移动底盘前瞻位移不确定度：
       // - 若上游 BaseMotionEstimator 已提供联合协方差 P_va，则严格传播 J*P_va*J^T + q_j*T^5/20*I；
@@ -1761,6 +1774,39 @@ Plan Planner::plan_impl(
     double pred_yaw = (*gimbal_yp)[0];
     double pred_pitch = (*gimbal_yp)[1];
     predict_gimbal_yp(eff_fire_latency_s, sol_yaw_lat, sol_pitch_lat, pred_yaw, pred_pitch);
+    // 在线延迟回环监测执行器预测残差（wrap-safe，区分 bias 与二阶矩 mse）
+    if (eff_fire_latency_s > 0.002 && std::isfinite(pred_yaw) && std::isfinite(pred_pitch)) {
+      std::int64_t best_dt = 12001;
+      int best_idx = -1;
+      for (std::size_t i = 0; i < gimbal_pred_hist_.size(); ++i) {
+        const auto & e = gimbal_pred_hist_[i];
+        if (e.target_us < 0) continue;
+        const std::int64_t adt = std::abs(plan_now_us - e.target_us);
+        if (adt < best_dt) {
+          best_dt = adt;
+          best_idx = static_cast<int>(i);
+        }
+      }
+      if (best_idx >= 0) {
+        const auto & e = gimbal_pred_hist_[static_cast<std::size_t>(best_idx)];
+        const double ey = tools::limit_rad((*gimbal_yp)[0] - e.yaw);
+        const double ep = tools::limit_rad((*gimbal_yp)[1] - e.pitch);
+        if (std::isfinite(ey) && std::isfinite(ep)) {
+          constexpr double kAlpha = 0.04;  // ~0.25s 平滑窗 @100Hz
+          constexpr double kMaxVarRad2 = (3.0 * M_PI / 180.0) * (3.0 * M_PI / 180.0);
+          gimbal_pred_bias_yaw_ = (1.0 - kAlpha) * gimbal_pred_bias_yaw_ + kAlpha * ey;
+          gimbal_pred_mse_yaw_ =
+            std::clamp((1.0 - kAlpha) * gimbal_pred_mse_yaw_ + kAlpha * ey * ey, 0.0, kMaxVarRad2);
+          gimbal_pred_mse_pitch_ =
+            std::clamp((1.0 - kAlpha) * gimbal_pred_mse_pitch_ + kAlpha * ep * ep, 0.0, kMaxVarRad2);
+        }
+        gimbal_pred_hist_[static_cast<std::size_t>(best_idx)].target_us = -1;
+      }
+      gimbal_pred_hist_[gimbal_pred_head_] = {
+        plan_now_us + static_cast<std::int64_t>(std::llround(eff_fire_latency_s * 1e6)),
+        pred_yaw, pred_pitch};
+      gimbal_pred_head_ = (gimbal_pred_head_ + 1) % gimbal_pred_hist_.size();
+    }
     // 扣除静态零偏后得到炮口在世界系的真实出膛弹道方向
     const double y_off = yaw_offset_.load(std::memory_order_relaxed);
     const double p_off = pitch_offset_.load(std::memory_order_relaxed);
@@ -1880,7 +1926,9 @@ Plan Planner::plan_impl(
       dp_cfg.shadow_price = fire_shadow_price(plan.diag.dist, is_outpost);
       dp_cfg.p_floor = eff_p_floor;
       dp_cfg.cooldown_steps = std::max(1, static_cast<int>(std::ceil(eff_cd / DT - 1e-9)));
+      const bool use_renewal = fire_dp_use_renewal_.load(std::memory_order_relaxed);
       dp_cfg.survival_per_step = fire_dp_survival_.load(std::memory_order_relaxed);
+      dp_cfg.rho_per_step = use_renewal ? fire_dp_rho_ema_ : 0.0;
       dp_cfg.switch_on_cost = fire_dp_switch_on_cost_.load(std::memory_order_relaxed);
       dp_cfg.switch_off_cost = fire_dp_switch_off_cost_.load(std::memory_order_relaxed);
       dp_cfg.currently_active = saved_last_fire;
@@ -1891,6 +1939,27 @@ Plan Planner::plan_impl(
       const bool p_ok = fire_dp::eligible_prob(plan.diag.p_hit, eff_p_floor);
       plan.fire = (plan.diag.valid && plan.diag.geo_ok && p_ok) && dp_res.fire_now;
       last_prob_fire_ = plan.fire;
+
+      // 在线估计单位自然时间步净收益率（Astra 推荐：长度 D 滑窗均值再做 EMA，无锯齿波且天然 <= (1-lambda)/D）
+      double y_t = 0.0;
+      if (fire_dp_cd_left_ > 0) {
+        --fire_dp_cd_left_;
+      } else if (plan.fire) {
+        y_t = std::max(0.0, plan.diag.p_hit - dp_cfg.shadow_price);
+        fire_dp_cd_left_ = std::max(0, dp_cfg.cooldown_steps - 1);
+      }
+      const std::size_t win_len = static_cast<std::size_t>(
+        std::clamp(dp_cfg.cooldown_steps, 1, static_cast<int>(fire_dp::kMaxHorizon)));
+      fire_dp_reward_hist_[fire_dp_reward_head_] = y_t;
+      fire_dp_reward_head_ = (fire_dp_reward_head_ + 1) % fire_dp::kMaxHorizon;
+      double win_sum = 0.0;
+      for (std::size_t w = 0; w < win_len; ++w) {
+        const std::size_t idx = (fire_dp_reward_head_ + fire_dp::kMaxHorizon - 1 - w) % fire_dp::kMaxHorizon;
+        win_sum += fire_dp_reward_hist_[idx];
+      }
+      const double win_mean = win_sum / static_cast<double>(win_len);
+      constexpr double kRhoEmaAlpha = 0.02;  // ~0.5s 平滑窗 @100Hz
+      fire_dp_rho_ema_ = (1.0 - kRhoEmaAlpha) * fire_dp_rho_ema_ + kRhoEmaAlpha * win_mean;
     }
   }
   if (latency_sup_.enabled()) {
