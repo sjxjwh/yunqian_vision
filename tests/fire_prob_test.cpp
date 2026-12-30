@@ -583,6 +583,177 @@ int run_pred_audit(const std::string & cfg)
   return 0;
 }
 
+int run_rollout_audit(const std::string & cfg)
+{
+  // Astra P0/P2 同快照诊断：
+  // 1) 在同一份仿真状态快照上对比 M2 / M4 / 闭环前向 Rollout(shadow SimGimbalModel)
+  // 2) 直接量化未来重规划误差（y_true(t+tau) - y_rollout(t+tau)）
+  // 3) 对 w=6 与 w=8 分别报告 26/60/80 ms 的 RMSE / P95 / Bias
+  const double bullet_speed = 23.0;
+  const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+  const double dt = 0.01;
+  const int steps = 2000;
+  const std::vector<double> omegas = {6.0, 8.0};
+  const std::vector<double> taus_ms = {26.0, 60.0, 80.0};
+
+  for (double w : omegas) {
+    std::printf("\n================ 同快照 Rollout 误差分解 (w=%.0f rad/s, N≈1955) ================\n", w);
+    auto_aim::Planner planner(cfg);
+    planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+    planner.set_fire_delay_jitter(0.005);
+    planner.set_fire_latency(0.026);
+    auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+    gimbal_model.reset(0.0, 0.0, 0ULL);
+
+    auto_aim::Target gt_target(3.0, w, 0.23, 0.03);
+    gt_target.name = auto_aim::ArmorName::three;
+    gt_target.armor_type = auto_aim::ArmorType::small;
+
+    std::vector<double> actual_yaw(steps, 0.0);
+    std::vector<double> r2_26(steps, 0.0), r2_60(steps, 0.0), r2_80(steps, 0.0);
+    std::vector<double> r4_26(steps, 0.0), r4_60(steps, 0.0), r4_80(steps, 0.0);
+    std::vector<double> rr_26(steps, 0.0), rr_60(steps, 0.0), rr_80(steps, 0.0);
+    std::vector<double> d_26(steps, 0.0), d_60(steps, 0.0), d_80(steps, 0.0);
+    std::vector<double> cmd_y(steps, 0.0), cmd_v(steps, 0.0), cmd_a(steps, 0.0);
+    std::vector<double> q_cur(steps, 0.0), v_cur(steps, 0.0);
+    std::vector<io::SimGimbalModel> snap_gm(steps);
+    std::vector<bool> valid(steps, false);
+
+    // 用 planner 默认 MODE=4 跑一次闭环记录轨迹与命令
+    for (int k = 0; k < steps; ++k) {
+      const double t_sec = k * dt;
+      const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+      if (k > 0) gt_target.predict(dt, Eigen::Vector3d::Zero());
+      auto_aim::Target est_target = gt_target;
+      auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est_target.ekf());
+      ekf.P.setZero();
+      ekf.P(0, 0) = 0.020 * 0.020;
+      ekf.P(2, 2) = 0.020 * 0.020;
+      ekf.P(4, 4) = 0.010 * 0.010;
+      ekf.P(6, 6) = 0.05 * 0.05;
+      ekf.P(7, 7) = 0.04;
+      ekf.P(8, 8) = 0.008 * 0.008;
+
+      const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      const Eigen::Vector2d cur_vyp = gimbal_model.state_vel_yp();
+      actual_yaw[k] = cur_yp[0];
+      q_cur[k] = cur_yp[0];
+      v_cur[k] = cur_vyp[0];
+      snap_gm[k] = gimbal_model;
+
+      auto_aim::SelfMotion sm;
+      sm.muzzle_in_gimbal = muzzle_in_gimbal;
+      auto plan = planner.plan(
+        est_target, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
+      cmd_y[k] = plan.yaw;
+      cmd_v[k] = plan.yaw_vel;
+      cmd_a[k] = plan.yaw_acc;
+      valid[k] = (t_sec >= 0.4) && plan.control;
+      gimbal_model.step(
+        plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+    }
+
+    // 用真实 500 Hz shadow SimGimbalModel 对当前指令做前向 Rollout，对比 M2/M4 解析公式（同一快照！）
+    constexpr double wn = 40.5;
+    constexpr double zeta = 0.81;
+    constexpr double alpha = zeta * wn;
+    const double wd = wn * std::sqrt(1.0 - zeta * zeta);
+    auto stats_line = [&](const char * label, const std::vector<double> & errs_rad) {
+      if (errs_rad.empty()) return;
+      double sum = 0.0, sum_sq = 0.0;
+      std::vector<double> ae;
+      ae.reserve(errs_rad.size());
+      for (double e : errs_rad) {
+        const double d = e * (180.0 / M_PI);
+        sum += d;
+        sum_sq += d * d;
+        ae.push_back(std::abs(d));
+      }
+      std::sort(ae.begin(), ae.end());
+      const double n = static_cast<double>(errs_rad.size());
+      const double p95 = ae[static_cast<size_t>(0.95 * (ae.size() - 1))];
+      std::printf(
+        "    %-22s Bias=%+6.3f° | RMSE=%6.3f° | P95=%6.3f°\n",
+        label, sum / n, std::sqrt(sum_sq / n), p95);
+    };
+
+    for (double tau_ms : taus_ms) {
+      const double tau_s = tau_ms * 1e-3;
+      const double r = tau_s / dt;
+      const int k0 = static_cast<int>(std::floor(r));
+      const double frac = r - static_cast<double>(k0);
+      const double g_tau = std::exp(-tau_s / 0.030);
+      const double env_tau = std::exp(-alpha * tau_s);
+      const double s_tau = std::sin(wd * tau_s) / wd;
+      const double a_tau = env_tau * (std::cos(wd * tau_s) + alpha * s_tau);
+      const double b_tau = env_tau * s_tau;
+
+      std::vector<double> e_roll, e_m2_qcmd, e_m4_qcmd, d_list, r2_list;
+      for (int k = 0; k < steps; ++k) {
+        if (!valid[k]) continue;
+        const int idx0 = k + k0;
+        const int idx1 = idx0 + (frac > 1e-9 ? 1 : 0);
+        if (idx1 >= steps) continue;
+        const double y_true =
+          (frac > 1e-9)
+            ? tools::limit_rad(
+                actual_yaw[idx0] + frac * tools::limit_rad(actual_yaw[idx1] - actual_yaw[idx0]))
+            : actual_yaw[idx0];
+
+        // R2: 从真实内部状态出发，按当前单拍常加速度指令前向推演（完全不含未来重规划）
+        io::SimGimbalModel sh = snap_gm[k];
+        const int sub_steps = static_cast<int>(std::lround(tau_s / 0.002));
+        for (int s = 1; s <= sub_steps; ++s) {
+          const double ds = s * 0.002;
+          const uint64_t t_ns = static_cast<uint64_t>((k * dt + ds) * 1e9);
+          const double y_ref = tools::limit_rad(cmd_y[k] + cmd_v[k] * ds + 0.5 * cmd_a[k] * ds * ds);
+          const double v_ref = std::clamp(cmd_v[k] + cmd_a[k] * ds, -16.5, 16.5);
+          sh.step(y_ref, v_ref, cmd_a[k], 0.0, 0.0, 0.0, t_ns);
+        }
+        const double y_roll = sh.state_yp()[0];
+        e_roll.push_back(tools::limit_rad(y_true - y_roll));
+
+        // 同一快照上比较 M2 / M4（以常加速度外推参考 cmd_y + cmd_v*tau + 0.5*cmd_a*tau^2 为 q_H）
+        const double q_h0 = cmd_y[k];
+        const double q_ht = tools::limit_rad(cmd_y[k] + cmd_v[k] * tau_s + 0.5 * cmd_a[k] * tau_s * tau_s);
+        const double e0 = tools::limit_rad(q_cur[k] - q_h0);
+        const double ev0 = v_cur[k] - cmd_v[k];
+        const double q2 = tools::limit_rad(q_ht + g_tau * e0);
+        const double D = (a_tau - g_tau) * e0 + b_tau * ev0;
+        const double q4 = tools::limit_rad(q2 + 0.77 * D);
+        const double r2 = tools::limit_rad(y_true - q2);
+        const double r4 = tools::limit_rad(y_true - q4);
+        e_m2_qcmd.push_back(r2);
+        e_m4_qcmd.push_back(r4);
+        d_list.push_back(D);
+        r2_list.push_back(r2);
+      }
+
+      double erD = 0.0, eDD = 0.0, err2 = 0.0, err4 = 0.0;
+      for (size_t i = 0; i < r2_list.size(); ++i) {
+        erD += r2_list[i] * d_list[i];
+        eDD += d_list[i] * d_list[i];
+        err2 += r2_list[i] * r2_list[i];
+        err4 += e_m4_qcmd[i] * e_m4_qcmd[i];
+      }
+      const double n = static_cast<double>(r2_list.size());
+      const double mse2 = err2 / n;
+      const double mse4 = err4 / n;
+      const double mse4_check = mse2 - 2.0 * 0.77 * (erD / n) + 0.77 * 0.77 * (eDD / n);
+      const double lam_opt = (eDD > 1e-18) ? (erD / eDD) : 0.0;
+      const double rmse_min_deg =
+        std::sqrt(std::max(0.0, mse2 - (erD * erD) / (n * std::max(1e-18, eDD)))) * (180.0 / M_PI);
+
+      std::printf("  tau=%3.0fms (N=%zu) | 恒等校验 |MSE4-check|=%.2e | lam*=%+.3f RMSE_min=%.3f°\n",
+        tau_ms, r2_list.size(), std::abs(mse4 - mse4_check), lam_opt, rmse_min_deg);
+      stats_line("R2(真实内部状态+常加)", e_roll);
+      stats_line("M2(一阶衰减,同快照)", e_m2_qcmd);
+      stats_line("M4(A+0.77,同快照)", e_m4_qcmd);
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -596,6 +767,9 @@ int main(int argc, char ** argv)
   }
   if (argc > 1 && std::strcmp(argv[1], "--audit-pred") == 0) {
     return run_pred_audit(cfg);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--audit-rollout") == 0) {
+    return run_rollout_audit(cfg);
   }
 
   const std::vector<Scenario> scenarios = {
