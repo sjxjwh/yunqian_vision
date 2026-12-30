@@ -1,11 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
 
-if(NOT OpenVINO_DIR)
-  set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake")
-endif()
-
-find_package(OpenVINO REQUIRED COMPONENTS Runtime)
-
 add_subdirectory(planner/tinympc)
 
 # ---- TensorRT（Jetson 上自带；找不到就只用 OpenVINO）----
@@ -54,7 +48,11 @@ if(TRT_INCLUDE_DIR AND TRT_LIB AND CUDART_LIB)
   list(APPEND AUTO_AIM_SRCS yolos/trt_engine.cpp)
   set(AUTO_AIM_TRT_LIBS ${TRT_LIB} ${TRT_PLUGIN_LIB} ${CUDART_LIB})
 else()
+if(OpenVINO_FOUND)
   message(STATUS "TensorRT not found, 只用 OpenVINO")
+else()
+  message(STATUS "TensorRT not found")
+endif()
 endif()
 
 # ---- CUDA 预处理（Jetson: 图像 letterbox/归一化放到 GPU）----
@@ -91,11 +89,20 @@ endif()
 if(AUTO_AIM_TRT_LIBS)
   target_compile_definitions(auto_aim PUBLIC SP_WITH_TENSORRT)
 endif()
+if(OpenVINO_FOUND)
+  target_compile_definitions(auto_aim PUBLIC SP_WITH_OPENVINO)
+  target_link_libraries(auto_aim openvino::runtime)
+endif()
+if(NOT OpenVINO_FOUND AND NOT AUTO_AIM_TRT_LIBS)
+  message(FATAL_ERROR
+    "Neither OpenVINO (SP_WITH_OPENVINO) nor TensorRT (SP_WITH_TENSORRT) was found. "
+    "Install OpenVINO (with -DWITH_OPENVINO=ON) or TensorRT + CUDA to build auto_aim.")
+endif()
 if(AUTO_AIM_CUDA_OFF)
   target_compile_definitions(auto_aim PUBLIC SP_WITH_CUDA_PREPROCESS)
   target_link_libraries(auto_aim ${CUDAToolkit_LIBRARIES})
 endif()
-target_link_libraries(auto_aim openvino::runtime tinympcstatic ${AUTO_AIM_TRT_LIBS})
+target_link_libraries(auto_aim tinympcstatic ${AUTO_AIM_TRT_LIBS})
 
 # 多线程命令生成直接调用 io::CBoard::send，只服务实机入口。
 # 单独成库，避免仿真入口为它去链接整个 io（海康/迈德威视 SDK）。

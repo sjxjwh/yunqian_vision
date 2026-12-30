@@ -74,15 +74,17 @@ public:
   explicit AimCorrector(const std::string & config_path);
 
   /// 每帧（或每次拿到云台姿态）记录姿态历史，供发射时按 fire_delay 回溯出膛瞬间姿态。
-  /// R_gimbal2world 为该时刻云台->世界旋转，origin 为出膛点（云台相对系，z 为 NaN 时用 muzzle_z_offset_）。
+  /// R_gimbal2world 为该时刻云台->世界旋转，origin 为出膛点（云台相对系，z 为 NaN 时用 muzzle_z_offset_），
+  /// self_vel 为该时刻世界系底盘/云台速度 (m/s)，用于动基座运动补偿与梯形位移积分。
   /// 仿真与实机共用：仿真每帧推 SHM muzzle 姿态，实机每次串口姿态到达推 IMU 姿态。
   void push_pose(
     Clock::time_point t, const Eigen::Matrix3d & R_gimbal2world,
     const Eigen::Vector3d & origin =
-      Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN()));
+      Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN()),
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
   /// 新的发射事件（实机同源接口）。t_feedback 为检测到发射计数跳变的时刻；
-  /// 内部出膛时刻 t_fire = t_feedback + fire_delay，并从姿态历史插值出膛 R 与 origin。
+  /// 内部出膛时刻 t_fire = t_feedback + fire_delay，并从姿态历史插值出膛 R、origin 与 self_vel。
   /// stop_range 为最大有效采样距离（建议传入目标距离 - 0.15m，避免匹配撞击反弹后的弹丸）。
   /// 若 t_fire 暂时超出姿态历史（发射帧姿态尚未进入历史），挂起等待后续 push_pose 推进后补发。
   void add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range = 25.0);
@@ -90,11 +92,13 @@ public:
   /// 新的发射事件（显式姿态重载，保留给离线测试/已知精确出膛姿态的场景）。
   /// t_fire 已含 fire_delay；R 为发射时刻的 R_gimbal2world；
   /// origin 为出膛点世界坐标（若 z 为 NaN 则退回 {0, 0, muzzle_z_offset_}）；
+  /// self_vel 为发射时刻世界系底盘/云台速度 (m/s)。
   void add_shot(
     Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
     const Eigen::Vector3d & origin =
       Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN()),
-    double stop_range = 25.0);
+    double stop_range = 25.0,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
   /// 每帧调用；solver 需已 set_R_gimbal2world(图像时刻姿态)
   /// 注意：会保留 bgr 的引用到下一帧做帧差，调用方之后不能再往这块图像上画东西
@@ -133,6 +137,7 @@ private:
     Clock::time_point t_fire;
     double yaw, pitch, v0, k;
     Eigen::Vector3d p0{0.0, 0.0, 0.0};
+    Eigen::Vector3d v_base = Eigen::Vector3d::Zero();  // 出膛时刻世界系底盘/云台速度 (m/s)
     double stop_range = 25.0;
     double wy = 0, wp = 0;  // rad/s，出膛时刻云台 yaw/pitch 角速度（诊断用，来自姿态历史）
     std::vector<Eigen::Vector2d> errs;  // rad: (yaw, pitch)
@@ -142,6 +147,12 @@ private:
     cv::Point2f match_obs, match_sim;
     // 可视化弹道缓存：出膛时一次性积分 [t] -> (r, z)，避免 draw 每帧重复 RK4（每发弹丸出膛参数不变）。
     std::vector<std::pair<double, Eigen::Vector2d>> traj_cache;  // (t, (r, z))
+  };
+  struct FlightEval
+  {
+    Eigen::Vector3d q;  // 从真实发射点起的惯性系位移 (m)
+    Eigen::Vector3d v;  // 成像时刻惯性系速度 (m/s)
+    Eigen::Matrix3d A;  // dq / dv_init (s)
   };
   struct Result
   {
@@ -157,6 +168,7 @@ private:
     Clock::time_point t;
     Eigen::Quaterniond q;      // R_gimbal2world 对应的四元数（归一化）
     Eigen::Vector3d origin;    // 出膛点（云台相对系）；z 为 NaN 表示未显式给出
+    Eigen::Vector3d self_vel = Eigen::Vector3d::Zero();  // 世界系速度 (m/s)
   };
   struct PendingShot
   {
@@ -199,17 +211,22 @@ private:
 
   double pose_history_s_ = 2.0;  // 姿态历史保留时长 (s)，需 > max_flight_ + fire_delay
 
-  static Eigen::Vector3d sim_pos(const Shot & s, double t);
+  static FlightEval eval_flight(const Shot & s, double t);
+  /// 在 poses_ 历史中对 [t0, t1] 内的 self_vel 做梯形积分，返回世界系位移 Δb（需已持有 mtx_）
+  Eigen::Vector3d integrate_displacement_locked(
+    Clock::time_point t0, Clock::time_point t1) const;
   void finalize(const Shot & s);
-  /// 在姿态历史中插值 t_query 时刻的出膛姿态；历史不足返回 false（需已持有 mtx_）
+  /// 在姿态历史中插值 t_query 时刻的出膛姿态与速度；历史不足返回 false（需已持有 mtx_）
   bool sample_pose(
-    Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out) const;
+    Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out,
+    Eigen::Vector3d & self_vel_out) const;
   /// 姿态历史中 t_query 处的云台 yaw/pitch 角速度（相邻两帧差分，需已持有 mtx_）
   void gimbal_rate(Clock::time_point t_query, double & wy, double & wp) const;
   /// 生成虚拟弹丸并入队（需已持有 mtx_）
   void add_shot_locked(
     Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
-    const Eigen::Vector3d & origin, double stop_range);
+    const Eigen::Vector3d & origin, double stop_range,
+    const Eigen::Vector3d & v_base = Eigen::Vector3d::Zero());
   bool estimate(double & ey, double & ep, double & sy, double & sp, int & n) const;
   void maybe_auto_apply();
   void maybe_sync_sigma();

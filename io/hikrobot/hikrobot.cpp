@@ -88,6 +88,7 @@ void HikRobot::set_frame_rate(double fps)
 {
   frame_rate_ = fps;
   if (!handle_) return;
+  MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", true);
   auto ret = MV_CC_SetFrameRate(handle_, static_cast<float>(frame_rate_));
   if (ret != MV_OK) tools::logger()->warn("设置帧率失败: {:#x}", ret);
 }
@@ -128,7 +129,14 @@ void HikRobot::capture_start()
   set_enum_value("GainAuto", MV_GAIN_MODE_OFF);
   set_float_value("ExposureTime", exposure_us_);
   set_float_value("Gain", gain_);
-  MV_CC_SetFrameRate(handle_, static_cast<float>(frame_rate_));  // 出图帧率上限（yaml: frame_rate）
+  // 显式开启硬件帧率控制并锁定出图帧率，保证帧间隔稳定（避免 200 FPS 附近漂移）
+  ret = MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", true);
+  if (ret != MV_OK) tools::logger()->warn("开启 AcquisitionFrameRateEnable 失败: {:#x}", ret);
+  ret = MV_CC_SetFrameRate(handle_, static_cast<float>(frame_rate_));  // 出图帧率上限（yaml: frame_rate）
+  if (ret != MV_OK) tools::logger()->warn("设置帧率 {} 失败: {:#x}", frame_rate_, ret);
+  // 始终只取最新帧，防止推理偶发抖动时 SDK FIFO 积压旧图拉大端到端延迟
+  ret = MV_CC_SetGrabStrategy(handle_, MV_GrabStrategy_LatestImagesOnly);
+  if (ret != MV_OK) tools::logger()->warn("设置 LatestImagesOnly 失败: {:#x}", ret);
 
   ret = MV_CC_StartGrabbing(handle_);
   if (ret != MV_OK) {
@@ -145,8 +153,6 @@ void HikRobot::capture_start()
     MV_CC_PIXEL_CONVERT_PARAM cvt_param;
 
     while (!capture_quit_) {
-      std::this_thread::sleep_for(1ms);
-
       unsigned int ret;
       unsigned int nMsec = 100;
 

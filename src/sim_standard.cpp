@@ -5,7 +5,9 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <deque>
 #include <iomanip>
+#include <random>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -26,6 +28,7 @@
 #include "tasks/auto_aim/tracker.hpp"
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
+#include "tools/base_motion_estimator.hpp"
 #include "tools/gimbal_csv_logger.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -306,6 +309,12 @@ int main(int argc, char * argv[])
     auto_aim::FireDiagnostics diag{};
     double muzzle_yaw_vel = 0.0;
     double muzzle_pitch_vel = 0.0;
+    double q_xy_adap = 0.0;
+    double q_w_adap = 0.0;
+    double lambda_xy = 0.0;
+    double lambda_w = 0.0;
+    double actual_fire_yaw_world = 0.0;
+    double self_spin = 0.0;
     Eigen::Vector2d gt_dxy = Eigen::Vector2d::Zero();
     bool has_recon = false;
     bool has_gt = false;
@@ -333,7 +342,8 @@ int main(int argc, char * argv[])
            "target_w,target_v_tan,self_speed,self_roll,"
            "ekf_sig_phase,ekf_sig_pos,ekf_sig_r,jumped,"
            "yaw_err_deg,pitch_err_deg,muzzle_yaw_vel,muzzle_pitch_vel,gt_dx,gt_dy,"
-           "p_phys,sigma_y_m,sigma_z_m\n";
+           "p_phys,sigma_y_m,sigma_z_m,sigma_y_ekf_m,q_xy_adap,q_w_adap,lambda_xy,lambda_w,"
+           "pred_fire_yaw_world,actual_fire_yaw_world,fire_yaw_err_mrad,self_spin\n";
       tools::logger()->info("[Sim] 逐发归因日志写入 {}", dump_shots_path);
     } else {
       tools::logger()->warn("[Sim] 无法打开逐发归因 CSV：{}", dump_shots_path);
@@ -361,7 +371,14 @@ int main(int argc, char * argv[])
                   << rec.diag.yaw_err * R2D << ',' << rec.diag.pitch_err * R2D << ','
                   << rec.muzzle_yaw_vel << ',' << rec.muzzle_pitch_vel << ',' << rec.gt_dxy.x()
                   << ',' << rec.gt_dxy.y() << ',' << rec.diag.p_phys << ',' << rec.diag.sigma_y_m
-                  << ',' << rec.diag.sigma_z_m << '\n';
+                  << ',' << rec.diag.sigma_z_m << ',' << rec.diag.sigma_y_ekf_m << ','
+                  << rec.q_xy_adap << ',' << rec.q_w_adap << ',' << rec.lambda_xy << ','
+                  << rec.lambda_w << ',' << rec.diag.pred_fire_yaw_world << ','
+                  << rec.actual_fire_yaw_world << ','
+                  << tools::limit_rad(rec.actual_fire_yaw_world - rec.diag.pred_fire_yaw_world) *
+                       1000.0
+                  << ',' << rec.self_spin << '\n';
+    shot_dump_csv.flush();
     pending_dumps.erase(it);
   };
 
@@ -480,6 +497,60 @@ int main(int argc, char * argv[])
   ProfileWindow prof;
   Eigen::Vector3d last_gimbal_ypr{0, 0, 0};
   Eigen::Vector3d last_muzzle_ypr{0, 0, 0};
+  tools::BaseMotionConfig base_cfg;
+  base_cfg.jerk_psd = 75.0;
+  base_cfg.default_vel_var = 0.015 * 0.015;
+  base_cfg.default_acc_var = 0.25 * 0.25;
+  // 可选 Singer/OU 加速度相关时间 τ_a (s)，抑制远距 T^5 方差爆炸（SIM_BASE_ACC_TAU_S=0.10）
+  const auto read_env_double = [](const char * name, double def_val) {
+    if (const char * v = std::getenv(name); v && *v) return std::atof(v);
+    return def_val;
+  };
+  base_cfg.acc_tau_s = std::max(0.0, read_env_double("SIM_BASE_ACC_TAU_S", 0.12));
+  tools::BaseMotionEstimator base_motion_est(base_cfg);
+  // 可选仿真合成独立 MEMS 6 轴 IMU 加速度流（SIM_SYNTH_IMU=1）：
+  // 200 ug/sqrt(Hz) @ 100 Hz ENBW -> sigma_a ≈ 0.02 m/s^2 + 低频 Gauss-Markov 零偏（初始 15 mg）
+  const bool sim_synth_imu = [] {
+    const char * v = std::getenv("SIM_SYNTH_IMU");
+    return v && std::string(v) == "1";
+  }();
+  std::mt19937 synth_imu_rng(4242);
+  std::normal_distribution<double> synth_imu_noise(0.0, 0.0196);
+  std::normal_distribution<double> synth_imu_rw(0.0, 0.001);
+  Eigen::Vector3d synth_imu_bias(0.147, -0.10, 0.05);  // ~15 mg 初始零偏
+  if (sim_synth_imu || base_cfg.acc_tau_s > 0.0) {
+    tools::logger()->info(
+      "[Sim] BaseMotion 配置: jerk_psd={:.1f}, acc_tau_s={:.3f}s, synth_imu={}",
+      base_cfg.jerk_psd, base_cfg.acc_tau_s, sim_synth_imu);
+  }
+  // 可选底盘通信延迟模拟（默认全 0 关闭，不影响原仿真行为）：
+  // SIM_CHASSIS_DELAY_MS / SIM_CHASSIS_JITTER_MS / SIM_CHASSIS_RATE_HZ
+  const double sim_chassis_delay_ms = std::max(0.0, read_env_double("SIM_CHASSIS_DELAY_MS", 0.0));
+  const double sim_chassis_jitter_ms = std::max(0.0, read_env_double("SIM_CHASSIS_JITTER_MS", 0.0));
+  const double sim_chassis_rate_hz = std::max(0.0, read_env_double("SIM_CHASSIS_RATE_HZ", 0.0));
+  const bool sim_chassis_link_enabled =
+    (sim_chassis_delay_ms > 0.0 || sim_chassis_jitter_ms > 0.0 || sim_chassis_rate_hz > 0.0);
+  struct ChassisLinkSample
+  {
+    uint64_t deliver_ts_ns = 0;
+    uint64_t sample_ts_ns = 0;
+    Eigen::Vector3d vel = Eigen::Vector3d::Zero();
+    Eigen::Vector3d acc = Eigen::Vector3d::Zero();
+    double wz = 0.0;
+  };
+  std::deque<ChassisLinkSample> chassis_link_q;
+  std::mt19937 chassis_link_rng(2027);
+  std::normal_distribution<double> chassis_jitter_dist(0.0, sim_chassis_jitter_ms);
+  uint64_t last_chassis_tx_ns = 0;
+  Eigen::Vector3d rx_self_vel = Eigen::Vector3d::Zero();
+  Eigen::Vector3d rx_self_acc = Eigen::Vector3d::Zero();
+  double rx_chassis_wz = 0.0;
+  double rx_chassis_age_ms = 0.0;
+  if (sim_chassis_link_enabled) {
+    tools::logger()->info(
+      "[Sim] 启用底盘 CAN+USB 通信延迟模拟: delay={:.1f}ms jitter={:.1f}ms rate={:.0f}Hz",
+      sim_chassis_delay_ms, sim_chassis_jitter_ms, sim_chassis_rate_hz);
+  }
   uint64_t last_rate_ts_ns = 0;
 
   // 100 Hz 独立 MPC 规划与发指令线程（与 src/standard_mpc.cpp 同构，消除视觉帧保持滞后）
@@ -503,7 +574,15 @@ int main(int argc, char * argv[])
     Eigen::Vector3d muzzle_origin{0, 0, 0};
     Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
     Eigen::Vector3d self_vel{0, 0, 0};
+    Eigen::Vector3d self_acc{0, 0, 0};
+    bool has_base_cov_va = false;
+    Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
+    double base_jerk_psd = 75.0;
+    double base_acc_tau_s = 0.0;
+    Eigen::Vector3d base_normal_w = Eigen::Vector3d::UnitZ();
+    bool base_normal_valid = false;
     Eigen::Vector3d chassis_rpy{0, 0, 0};
+    double chassis_wz = 0.0;
     std::optional<auto_aim::Target> target;
     tools::ViewerFrame view_base;
     cv::Mat img;
@@ -530,6 +609,9 @@ int main(int argc, char * argv[])
       uint64_t last_live_seq = 0;
       auto next_tick = std::chrono::steady_clock::now();
       auto last_plan_report = next_tick;
+      uint64_t diag_ticks = 0, diag_valid = 0, diag_geo = 0, diag_conf = 0, diag_edge = 0;
+      std::vector<double> win_sig_y_tot, win_sig_y_ekf, win_q_xy, win_q_w;
+      uint64_t win_lam_cnt = 0, win_lam_xy_hit = 0, win_lam_w_hit = 0;
       auto last_plan_tick = std::chrono::steady_clock::time_point{};
 
       struct MuzzlePoseSample
@@ -568,7 +650,15 @@ int main(int argc, char * argv[])
         Eigen::Vector3d muzzle_origin;
         Eigen::Vector3d muzzle_in_gimbal{0, 0, 0};
         Eigen::Vector3d self_vel{0, 0, 0};
+        Eigen::Vector3d self_acc{0, 0, 0};
+        bool has_base_cov_va = false;
+        Eigen::Matrix<double, 6, 6> base_cov_va = Eigen::Matrix<double, 6, 6>::Zero();
+        double base_jerk_psd = 75.0;
+        double base_acc_tau_s = 0.0;
+        Eigen::Vector3d base_normal_w = Eigen::Vector3d::UnitZ();
+        bool base_normal_valid = false;
         Eigen::Vector3d chassis_rpy{0, 0, 0};
+        double chassis_wz = 0.0;
         std::optional<auto_aim::Target> opt_target;
         tools::ViewerFrame view;
         cv::Mat pub_img;
@@ -594,7 +684,15 @@ int main(int argc, char * argv[])
             muzzle_origin = shared.muzzle_origin;
             muzzle_in_gimbal = shared.muzzle_in_gimbal;
             self_vel = shared.self_vel;
+            self_acc = shared.self_acc;
+            has_base_cov_va = shared.has_base_cov_va;
+            base_cov_va = shared.base_cov_va;
+            base_jerk_psd = shared.base_jerk_psd;
+            base_acc_tau_s = shared.base_acc_tau_s;
+            base_normal_w = shared.base_normal_w;
+            base_normal_valid = shared.base_normal_valid;
             chassis_rpy = shared.chassis_rpy;
+            chassis_wz = shared.chassis_wz;
             opt_target = shared.target;
             view = shared.view_base;
             armor_count = shared.armor_count;
@@ -635,9 +733,18 @@ int main(int argc, char * argv[])
           const Eigen::Vector2d fire_yp(muzzle_ypr[0], muzzle_ypr[1]);
           auto_aim::SelfMotion self_motion;
           self_motion.vel = self_vel;
+          self_motion.acc = self_acc;
+          self_motion.snapshot_age_s = frame_age_s;
+          self_motion.has_cov_va = has_base_cov_va;
+          self_motion.cov_va = base_cov_va;
+          self_motion.jerk_psd = base_jerk_psd;
+          self_motion.acc_tau_s = base_acc_tau_s;
+          self_motion.normal_w = base_normal_w;
+          self_motion.normal_valid = base_normal_valid;
           self_motion.roll = gimbal_ypr[2];
           self_motion.pitch = chassis_rpy[1];
           self_motion.muzzle_in_gimbal = muzzle_in_gimbal;
+          self_motion.chassis_wz = chassis_wz;
           auto plan = planner->plan(opt_target, bullet_speed, fire_yp, frame_age_s, self_motion);
 
           io::Command command{plan.control, plan.fire, plan.yaw, plan.pitch};
@@ -676,7 +783,7 @@ int main(int argc, char * argv[])
             std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
           gimbal.send(
             command, distance, wall_now_ns, plan.yaw_vel, plan.yaw_acc, plan.pitch_vel,
-            plan.pitch_acc, Eigen::Vector2d(muzzle_ypr[0], muzzle_ypr[1]));
+            plan.pitch_acc, Eigen::Vector2d(muzzle_ypr[0], muzzle_ypr[1]), chassis_wz);
 
           if (gimbal_log.is_open()) {
             const bool new_meas = (gen != last_logged_gen);
@@ -776,6 +883,27 @@ int main(int argc, char * argv[])
           // 未开自瞄且未手动开火时不发弹；手动开火或自瞄开火时均沿真实炮口 muzzle_ypr 发射并计入命中率。
           const bool active_control = command.control && sim_following;
           const bool active_fire = (sim_following && command.shoot) || sim_rt.manual_shoot;
+          if (sim_following) {
+            ++diag_ticks;
+            if (active_control) {
+              ++diag_valid;
+              if (plan.diag.geo_ok) {
+                ++diag_geo;
+                if (active_fire) ++diag_conf;
+              } else if (active_fire) {
+                ++diag_edge;
+              }
+              if (plan.diag.valid && opt_target.has_value()) {
+                win_sig_y_tot.push_back(plan.diag.sigma_y_m);
+                win_sig_y_ekf.push_back(plan.diag.sigma_y_ekf_m);
+                win_q_xy.push_back(opt_target->q_xy_adap());
+                win_q_w.push_back(opt_target->q_w_adap());
+                ++win_lam_cnt;
+                if (opt_target->last_lambda_xy() > 5.991) ++win_lam_xy_hit;
+                if (opt_target->last_lambda_w() > 3.841) ++win_lam_w_hit;
+              }
+            }
+          }
           const double recon_ref_yaw = plan.ref_yaw;
           const double recon_ref_pitch = plan.ref_pitch;
           uint64_t recon_fired_sid = 0;
@@ -812,7 +940,17 @@ int main(int argc, char * argv[])
               rec.diag = plan.diag;
               rec.muzzle_yaw_vel = muzzle_yaw_vel;
               rec.muzzle_pitch_vel = muzzle_pitch_vel;
+              if (opt_target.has_value()) {
+                rec.q_xy_adap = opt_target->q_xy_adap();
+                rec.q_w_adap = opt_target->q_w_adap();
+                rec.lambda_xy = opt_target->last_lambda_xy();
+                rec.lambda_w = opt_target->last_lambda_w();
+              }
               rec.gt_dxy = last_gt_dxy;
+              const bool used_fire_ypr =
+                (fire_t_sec >= 0.0 && fire_t_sec <= t_sec && (t_sec - fire_t_sec) <= 0.1);
+              rec.actual_fire_yaw_world = used_fire_ypr ? fire_ypr[0] : muzzle_ypr[0];
+              rec.self_spin = chassis_wz;
               pending_dumps.emplace(did, rec);
               recon_sid_to_dump[recon_fired_sid] = did;
               gt_sid_to_dump[gt_fired_sid] = did;
@@ -907,12 +1045,45 @@ int main(int argc, char * argv[])
           if (now - last_plan_report >= std::chrono::seconds(1)) {
             int vf = vis_frames.exchange(0);
             int pf = plan_frames.exchange(0);
+            const double p_v = (diag_ticks > 0) ? (100.0 * diag_valid / diag_ticks) : 0.0;
+            const double d_geo = (diag_valid > 0) ? (100.0 * diag_geo / diag_valid) : 0.0;
+            const double d_conf = (diag_geo > 0) ? (100.0 * diag_conf / diag_geo) : 0.0;
+            const double d_edge = (diag_valid > 0) ? (100.0 * diag_edge / diag_valid) : 0.0;
+            auto vec_mean = [](const std::vector<double> & v) {
+              if (v.empty()) return 0.0;
+              return std::accumulate(v.begin(), v.end(), 0.0) / static_cast<double>(v.size());
+            };
+            auto vec_med = [](std::vector<double> v) {
+              if (v.empty()) return 0.0;
+              std::sort(v.begin(), v.end());
+              return v[v.size() / 2];
+            };
+            const double sy_tot_mean = vec_mean(win_sig_y_tot);
+            const double sy_tot_med = vec_med(win_sig_y_tot);
+            const double sy_ekf_mean = vec_mean(win_sig_y_ekf);
+            const double sy_ekf_med = vec_med(win_sig_y_ekf);
+            const double qxy_mean = vec_mean(win_q_xy);
+            const double qxy_med = vec_med(win_q_xy);
+            const double qw_mean = vec_mean(win_q_w);
+            const double qw_med = vec_med(win_q_w);
+            const double lxy_pct =
+              (win_lam_cnt > 0) ? (100.0 * win_lam_xy_hit / win_lam_cnt) : 0.0;
+            const double lw_pct =
+              (win_lam_cnt > 0) ? (100.0 * win_lam_w_hit / win_lam_cnt) : 0.0;
+            win_sig_y_tot.clear();
+            win_sig_y_ekf.clear();
+            win_q_xy.clear();
+            win_q_w.clear();
+            win_lam_cnt = 0;
+            win_lam_xy_hit = 0;
+            win_lam_w_hit = 0;
             tools::logger()->info(
               "[Sim] 视觉 {} FPS / 规划 {} Hz，检出装甲 {}，跟踪目标 {}，control={} "
               "cmd_yaw={:.1f}° cmd_pitch={:.1f}° muzzle_yaw={:.1f}° muzzle_pitch={:.1f}° "
               "dist={:.3f}m bearing={:.1f}° w={:.2f} r={:.3f} id={} "
               "recon_hit={:.1f}%({}/{}) sim_hit={:.1f}%({}/{}) "
-              "fire_duty={:.1f}% yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}°",
+              "fire_duty={:.1f}% [P(V)={:.1f}% D_geo={:.1f}% D_conf={:.1f}% D_edge={:.1f}%] yaw_rms={:.2f}° gt_dxy=({:+.3f},{:+.3f})m v_self={:.2f}m/s roll={:.1f}° "
+              "sig_y={:.4f}/{:.4f}(med {:.4f}/{:.4f}) q=({:.1f},{:.1f},med {:.1f}/{:.1f}) lam=({:.1f}%,{:.1f}%)",
               vf, pf, armor_count, opt_target.has_value() ? 1 : 0, command.control,
               command.yaw * 180 / M_PI, command.pitch * 180 / M_PI, muzzle_ypr[0] * 180 / M_PI,
               muzzle_ypr[1] * 180 / M_PI, distance, target_bearing,
@@ -920,8 +1091,10 @@ int main(int argc, char * argv[])
               opt_target.has_value() ? opt_target->ekf_x()[8] : 0.0,
               opt_target.has_value() ? opt_target->last_id : -1, msnap.hit_rate * 100.0, msnap.hits,
               msnap.resolved, view.sim_hit_rate * 100.0, view.sim_hits, view.sim_resolved_shots,
-              msnap.fire_duty * 100.0, msnap.yaw_err_rms * 180 / M_PI, last_gt_dxy.x(),
-              last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI);
+              msnap.fire_duty * 100.0, p_v, d_geo, d_conf, d_edge, msnap.yaw_err_rms * 180 / M_PI,
+              last_gt_dxy.x(), last_gt_dxy.y(), self_vel.norm(), gimbal_ypr[2] * 180 / M_PI,
+              sy_tot_mean, sy_ekf_mean, sy_tot_med, sy_ekf_med, qxy_mean, qw_mean, qxy_med, qw_med,
+              lxy_pct, lw_pct);
             last_plan_report = now;
             if (enable_profile) prof.dump_and_clear();
           }
@@ -1000,12 +1173,102 @@ int main(int argc, char * argv[])
     }
     last_gimbal_ypr = gimbal_ypr;
     last_muzzle_ypr = muzzle_ypr;
+    const Eigen::Vector3d self_vel_true = camera.chassis_vel_world();
+    const Eigen::Vector3d self_acc_true = camera.chassis_acc_world();
+    const double chassis_wz_true = camera.chassis_wz();
+    Eigen::Vector3d self_vel = self_vel_true;
+    Eigen::Vector3d self_acc_meas = self_acc_true;
+    double chassis_wz_meas = chassis_wz_true;
+    double extra_chassis_age_s = 0.0;
+    if (sim_chassis_link_enabled) {
+      const uint64_t now_ns = camera.timestamp_ns();
+      const uint64_t period_ns =
+        (sim_chassis_rate_hz > 1.0) ? static_cast<uint64_t>(1e9 / sim_chassis_rate_hz) : 0ULL;
+      if (period_ns == 0 || last_chassis_tx_ns == 0 || now_ns >= last_chassis_tx_ns + period_ns) {
+        last_chassis_tx_ns = now_ns;
+        const double j_ms = (sim_chassis_jitter_ms > 0.0) ? chassis_jitter_dist(chassis_link_rng) : 0.0;
+        const double d_ms = std::max(0.0, sim_chassis_delay_ms + j_ms);
+        chassis_link_q.push_back(ChassisLinkSample{
+          now_ns + static_cast<uint64_t>(d_ms * 1e6), now_ns, self_vel_true, self_acc_true,
+          chassis_wz_true});
+      }
+      while (!chassis_link_q.empty() && chassis_link_q.front().deliver_ts_ns <= now_ns) {
+        const auto & s = chassis_link_q.front();
+        rx_self_vel = s.vel;
+        rx_self_acc = s.acc;
+        rx_chassis_wz = s.wz;
+        rx_chassis_age_ms =
+          (now_ns >= s.sample_ts_ns) ? static_cast<double>(now_ns - s.sample_ts_ns) * 1e-6 : 0.0;
+        chassis_link_q.pop_front();
+      }
+      self_vel = rx_self_vel;
+      self_acc_meas = rx_self_acc;
+      chassis_wz_meas = rx_chassis_wz;
+      extra_chassis_age_s = rx_chassis_age_ms * 1e-3;
+    }
+    const int64_t obs_ts_ns = static_cast<int64_t>(camera.timestamp_ns());
+    const Eigen::Vector3d c_rpy = camera.chassis_rpy();
+    const bool c_rpy_finite = c_rpy.allFinite();
+    Eigen::Quaterniond q_WB = Eigen::Quaterniond::Identity();
+    if (c_rpy_finite) {
+      q_WB =
+        Eigen::AngleAxisd(c_rpy[2], Eigen::Vector3d::UnitZ()) *
+        Eigen::AngleAxisd(c_rpy[1], Eigen::Vector3d::UnitY()) *
+        Eigen::AngleAxisd(c_rpy[0], Eigen::Vector3d::UnitX());
+    }
+    if (sim_synth_imu) {
+      // 合成独立 MEMS 6 轴 IMU + 2D 车体系轮速 (vx_B, vy_B)，兼容平地与斜坡
+      const Eigen::Vector3d v_B = q_WB.toRotationMatrix().transpose() * self_vel;
+      base_motion_est.update_velocity_body_2d(obs_ts_ns, q_WB, v_B.head<2>());
+      // Gauss-Markov 低频零偏 + 独立白噪声（典型消费级 MEMS 200 ug/sqrt(Hz) @ 100Hz）
+      synth_imu_bias = 0.999 * synth_imu_bias +
+                       Eigen::Vector3d(
+                         synth_imu_rw(synth_imu_rng), synth_imu_rw(synth_imu_rng),
+                         synth_imu_rw(synth_imu_rng));
+      const Eigen::Vector3d g_W(0.0, 0.0, -9.80665);
+      const Eigen::Vector3d f_B =
+        q_WB.toRotationMatrix().transpose() * (self_acc_meas - g_W) + synth_imu_bias +
+        Eigen::Vector3d(
+          synth_imu_noise(synth_imu_rng), synth_imu_noise(synth_imu_rng),
+          synth_imu_noise(synth_imu_rng));
+      base_motion_est.update_acceleration_body(obs_ts_ns, q_WB, f_B, -g_W);
+    } else {
+      // 兼容舵轮/全向轮/轮腿通用接口：仅补接底盘姿态与 Z 轴角速度，不改变 update_velocity 观测与噪声
+      if (c_rpy_finite) {
+        const Eigen::Vector3d omega_B = std::isfinite(chassis_wz_meas)
+                                          ? Eigen::Vector3d(0.0, 0.0, chassis_wz_meas)
+                                          : Eigen::Vector3d::Zero();
+        base_motion_est.set_attitude(q_WB, omega_B);
+      }
+      base_motion_est.update_velocity(obs_ts_ns, self_vel);
+      // 注：daedalus 的 chassis_observation.accel_xyz_mps2 目前是同源 v_body 差分，
+      // 按 math-reasoner 审查结论默认不作为独立 KF 观测重复融合；待接入真实独立 IMU 加速度后设
+      // SIM_FUSE_CHASSIS_ACC=1 开启（同时间戳更新，不再加 +1000ns 伪偏移）。
+      static const bool fuse_chassis_acc = [] {
+        const char * v = std::getenv("SIM_FUSE_CHASSIS_ACC");
+        return v && std::string(v) == "1";
+      }();
+      if (fuse_chassis_acc) {
+        base_motion_est.update_acceleration(obs_ts_ns, self_acc_meas);
+      }
+    }
+    const auto base_est = base_motion_est.estimate();
+    static bool logged_base_normal = false;
+    if (!logged_base_normal) {
+      logged_base_normal = true;
+      tools::logger()->info(
+        "[Sim] BaseMotion 姿态首帧透传至 SelfMotion: synth_imu={}, rpy_finite={}, "
+        "normal_valid={}, base_normal_w=({:.4f},{:.4f},{:.4f})",
+        sim_synth_imu, c_rpy_finite, base_est.normal_valid, base_est.normal_w.x(),
+        base_est.normal_w.y(), base_est.normal_w.z());
+    }
     last_rate_ts_ns = camera.timestamp_ns();
+    (void)extra_chassis_age_s;
 
     if (corrector) {
-      // 实机同源：每帧把当前 muzzle 姿态推入历史缓冲；launch_count 跳变时由 AimCorrector
-      // 按 fire_delay 回溯出膛瞬间姿态，不再用"发现跳变那一帧"的姿态冒充出膛姿态。
-      corrector->push_pose(img_sim_tp, R_muzzle2world, corrector_origin);
+      // 实机同源：每帧把当前 muzzle 姿态与世界系速度推入历史缓冲；launch_count 跳变时由 AimCorrector
+      // 按 fire_delay 回溯出膛瞬间姿态与速度，并做动基座位移梯形积分补偿。
+      corrector->push_pose(img_sim_tp, R_muzzle2world, corrector_origin, self_vel);
       {
         Eigen::Vector3d dbg_odom = camera.gimbal_in_world();
         camera.client().peek_odom_pos(dbg_odom);
@@ -1039,8 +1302,8 @@ int main(int argc, char * argv[])
     }
 
     const auto t_det0 = std::chrono::steady_clock::now();
-    const Eigen::Vector3d self_vel = camera.chassis_vel_world();
     const Eigen::Vector3d chassis_rpy = camera.chassis_rpy();
+    const double chassis_wz = sim_chassis_link_enabled ? chassis_wz_meas : camera.chassis_wz();
     const cv::Rect focus_roi = tracker.focus_roi(img.size(), timestamp, self_vel);
     auto armors = detector.detect(img, focus_roi);
     const auto t_det1 = std::chrono::steady_clock::now();
@@ -1178,7 +1441,15 @@ int main(int argc, char * argv[])
         // 这里换算到炮口系（吸收 pose_correction 25° 偏置），与 muzzle_origin 严格对齐。
         shared.muzzle_in_gimbal = R_muzzle2world.transpose() * muzzle_origin;
         shared.self_vel = self_vel;
+        shared.self_acc = base_est.acceleration_W;
+        shared.has_base_cov_va = base_est.initialized && base_est.velocity_valid;
+        shared.base_cov_va = base_est.covariance_pva.block<6, 6>(3, 3);
+        shared.base_jerk_psd = base_motion_est.config().jerk_psd;
+        shared.base_acc_tau_s = base_motion_est.config().acc_tau_s;
+        shared.base_normal_w = base_est.normal_w;
+        shared.base_normal_valid = base_est.normal_valid;
         shared.chassis_rpy = chassis_rpy;
+        shared.chassis_wz = chassis_wz;
         shared.target = targets.empty() ? std::nullopt : std::optional<auto_aim::Target>(targets.front());
         shared.view_base = std::move(view);
         shared.img = pub_frame;
@@ -1220,7 +1491,8 @@ int main(int argc, char * argv[])
         sim_plates.push_back(p);
       }
     }
-    gimbal.send(command, distance, camera.timestamp_ns());
+    gimbal.send(
+      command, distance, camera.timestamp_ns(), 0.0, 0.0, 0.0, 0.0, std::nullopt, chassis_wz);
 
     if (gimbal_log.is_open()) {
       tools::GimbalLogSample sample;

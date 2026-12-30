@@ -243,12 +243,13 @@ AimCorrector::AimCorrector(const std::string & config_path)
 }
 
 void AimCorrector::push_pose(
-  Clock::time_point t, const Eigen::Matrix3d & R_gimbal2world, const Eigen::Vector3d & origin)
+  Clock::time_point t, const Eigen::Matrix3d & R_gimbal2world, const Eigen::Vector3d & origin,
+  const Eigen::Vector3d & self_vel)
 {
   std::lock_guard<std::mutex> lk(mtx_);
   // 丢弃乱序/过旧的样本（实机串口与仿真 SHM 都基本单调，偶发抖动直接丢弃保单调性）
   if (!poses_.empty() && t <= poses_.back().t) return;
-  poses_.push_back({t, Eigen::Quaterniond(R_gimbal2world).normalized(), origin});
+  poses_.push_back({t, Eigen::Quaterniond(R_gimbal2world).normalized(), origin, self_vel});
   const auto t_min = t - std::chrono::duration_cast<Clock::duration>(
                             std::chrono::duration<double>(pose_history_s_));
   while (!poses_.empty() && poses_.front().t < t_min) poses_.pop_front();
@@ -268,13 +269,16 @@ void AimCorrector::push_pose(
     if (poses_.back().t < t_pose) break;  // 历史仍不够新，保留剩余挂起
     Eigen::Matrix3d R;
     Eigen::Vector3d org;
-    if (sample_pose(t_pose, R, org)) add_shot_locked(t_fire, R, it->v0, it->k, org, it->stop_range);
+    Eigen::Vector3d v_base;
+    if (sample_pose(t_pose, R, org, v_base))
+      add_shot_locked(t_fire, R, it->v0, it->k, org, it->stop_range, v_base);
     it = pending_shots_.erase(it);
   }
 }
 
 bool AimCorrector::sample_pose(
-  Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out) const
+  Clock::time_point t_query, Eigen::Matrix3d & R_out, Eigen::Vector3d & origin_out,
+  Eigen::Vector3d & self_vel_out) const
 {
   // 调用方需已持有 mtx_
   if (poses_.size() < 2) return false;
@@ -294,6 +298,7 @@ bool AimCorrector::sample_pose(
   const double taq = seconds(t_query - a.t);
   const double k = (tab > 1e-9) ? std::clamp(taq / tab, 0.0, 1.0) : 0.0;
   R_out = a.q.slerp(k, b.q).normalized().toRotationMatrix();
+  self_vel_out = a.self_vel + k * (b.self_vel - a.self_vel);
   const bool a_ok = !std::isnan(a.origin.z());
   const bool b_ok = !std::isnan(b.origin.z());
   if (a_ok && b_ok)
@@ -305,6 +310,45 @@ bool AimCorrector::sample_pose(
   else
     origin_out = Eigen::Vector3d(0.0, 0.0, std::numeric_limits<double>::quiet_NaN());
   return true;
+}
+
+Eigen::Vector3d AimCorrector::integrate_displacement_locked(
+  Clock::time_point t0, Clock::time_point t1) const
+{
+  if (t1 <= t0 || poses_.empty()) return Eigen::Vector3d::Zero();
+  if (poses_.size() == 1) return poses_.front().self_vel * seconds(t1 - t0);
+
+  auto interp_vel = [this](Clock::time_point tq) -> Eigen::Vector3d {
+    if (tq <= poses_.front().t) return poses_.front().self_vel;
+    if (tq >= poses_.back().t) return poses_.back().self_vel;
+    size_t lo = 0, hi = poses_.size() - 1;
+    while (lo + 1 < hi) {
+      const size_t mid = (lo + hi) / 2;
+      if (poses_[mid].t < tq)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    const auto & a = poses_[lo];
+    const auto & b = poses_[hi];
+    const double tab = seconds(b.t - a.t);
+    const double k = (tab > 1e-9) ? std::clamp(seconds(tq - a.t) / tab, 0.0, 1.0) : 0.0;
+    return a.self_vel + k * (b.self_vel - a.self_vel);
+  };
+
+  Eigen::Vector3d disp = Eigen::Vector3d::Zero();
+  Clock::time_point cur_t = t0;
+  Eigen::Vector3d cur_v = interp_vel(t0);
+  for (const auto & p : poses_) {
+    if (p.t <= t0) continue;
+    if (p.t >= t1) break;
+    disp += 0.5 * (cur_v + p.self_vel) * seconds(p.t - cur_t);
+    cur_t = p.t;
+    cur_v = p.self_vel;
+  }
+  const Eigen::Vector3d v1 = interp_vel(t1);
+  disp += 0.5 * (cur_v + v1) * seconds(t1 - cur_t);
+  return disp;
 }
 
 void AimCorrector::add_shot(Clock::time_point t_feedback, double v0, double k, double stop_range)
@@ -322,7 +366,9 @@ void AimCorrector::add_shot(Clock::time_point t_feedback, double v0, double k, d
   }
   Eigen::Matrix3d R;
   Eigen::Vector3d origin;
-  if (sample_pose(t_pose, R, origin)) add_shot_locked(t_fire, R, v0, k, origin, stop_range);
+  Eigen::Vector3d v_base;
+  if (sample_pose(t_pose, R, origin, v_base))
+    add_shot_locked(t_fire, R, v0, k, origin, stop_range, v_base);
 }
 
 void AimCorrector::gimbal_rate(Clock::time_point t_query, double & wy, double & wp) const
@@ -351,24 +397,73 @@ void AimCorrector::gimbal_rate(Clock::time_point t_query, double & wy, double & 
   wp = (p1 - p0) / dt;
 }
 
-Eigen::Vector3d AimCorrector::sim_pos(const Shot & s, double t)
+AimCorrector::FlightEval AimCorrector::eval_flight(const Shot & s, double t)
 {
-  double r, z;
-  tools::ballistic_point(s.v0, s.pitch, s.k, t, r, z);
-  return s.p0 + Eigen::Vector3d(r * std::cos(s.yaw), r * std::sin(s.yaw), z);
+  static const Eigen::Vector3d g(0.0, 0.0, -9.7833);
+  const double cp = std::cos(s.pitch), sp = std::sin(s.pitch);
+  const double cy = std::cos(s.yaw), sy = std::sin(s.yaw);
+  const Eigen::Vector3d e_launch(cp * cy, cp * sy, sp);
+  const Eigen::Vector3d v_init = s.v0 * e_launch + s.v_base;
+
+  if (t <= 0.0) {
+    return {Eigen::Vector3d::Zero(), v_init, Eigen::Matrix3d::Zero()};
+  }
+  if (s.k <= 0.0) {
+    return {v_init * t + 0.5 * g * t * t, v_init + g * t, t * Eigen::Matrix3d::Identity()};
+  }
+
+  // 3D 耦合二次空气阻力 + 变分灵敏度 A(t) = dq/dv_init 联合固定步长 RK4 积分
+  const int steps = std::max(2, static_cast<int>(std::ceil(t / 0.005)));
+  const double dt = t / static_cast<double>(steps);
+  const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+
+  Eigen::Vector3d q = Eigen::Vector3d::Zero();
+  Eigen::Vector3d v = v_init;
+  Eigen::Matrix3d A = Eigen::Matrix3d::Zero();
+  Eigen::Matrix3d B = I;
+
+  auto deriv = [&](
+                 const Eigen::Vector3d & vel, const Eigen::Matrix3d & Bmat, Eigen::Vector3d & dq,
+                 Eigen::Vector3d & dv, Eigen::Matrix3d & dA, Eigen::Matrix3d & dB) {
+    dq = vel;
+    const double spd = vel.norm();
+    dv = g - s.k * spd * vel;
+    dA = Bmat;
+    if (spd > 1e-9) {
+      const Eigen::Matrix3d D = -s.k * (spd * I + (vel * vel.transpose()) / spd);
+      dB = D * Bmat;
+    } else {
+      dB.setZero();
+    }
+  };
+
+  for (int i = 0; i < steps; ++i) {
+    Eigen::Vector3d dq1, dv1, dq2, dv2, dq3, dv3, dq4, dv4;
+    Eigen::Matrix3d dA1, dB1, dA2, dB2, dA3, dB3, dA4, dB4;
+    deriv(v, B, dq1, dv1, dA1, dB1);
+    deriv(v + 0.5 * dt * dv1, B + 0.5 * dt * dB1, dq2, dv2, dA2, dB2);
+    deriv(v + 0.5 * dt * dv2, B + 0.5 * dt * dB2, dq3, dv3, dA3, dB3);
+    deriv(v + dt * dv3, B + dt * dB3, dq4, dv4, dA4, dB4);
+
+    q += (dt / 6.0) * (dq1 + 2.0 * dq2 + 2.0 * dq3 + dq4);
+    v += (dt / 6.0) * (dv1 + 2.0 * dv2 + 2.0 * dv3 + dv4);
+    A += (dt / 6.0) * (dA1 + 2.0 * dA2 + 2.0 * dA3 + dA4);
+    B += (dt / 6.0) * (dB1 + 2.0 * dB2 + 2.0 * dB3 + dB4);
+  }
+  return {q, v, A};
 }
 
 void AimCorrector::add_shot(
   Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
-  const Eigen::Vector3d & origin, double stop_range)
+  const Eigen::Vector3d & origin, double stop_range, const Eigen::Vector3d & self_vel)
 {
   std::lock_guard<std::mutex> lk(mtx_);
-  add_shot_locked(t_fire, R_gimbal2world, v0, k, origin, stop_range);
+  add_shot_locked(t_fire, R_gimbal2world, v0, k, origin, stop_range, self_vel);
 }
 
 void AimCorrector::add_shot_locked(
   Clock::time_point t_fire, const Eigen::Matrix3d & R_gimbal2world, double v0, double k,
-  const Eigen::Vector3d & origin, double stop_range)
+  const Eigen::Vector3d & origin, double stop_range, const Eigen::Vector3d & v_base)
 {
   // 云台 x 轴在世界系中的方向 = 枪管方向（与 Aimer/Planner 模型一致）
   const Eigen::Vector3d dir = R_gimbal2world.col(0);
@@ -380,6 +475,7 @@ void AimCorrector::add_shot_locked(
   s.v0 = v0;
   s.k = k;
   s.p0 = std::isnan(origin.z()) ? Eigen::Vector3d(0.0, 0.0, muzzle_z_offset_) : origin;
+  s.v_base = v_base;
   s.stop_range = std::clamp(stop_range, 0.5, 25.0);
   gimbal_rate(t_fire, s.wy, s.wp);
   // 出膛时一次性缓存可视化弹道（解析无阻力抛物线，零 RK4；draw 预览用，不追求与 sim_pos 精确一致，
@@ -422,11 +518,13 @@ void AimCorrector::update(const cv::Mat & bgr, Clock::time_point t_img, const So
   const cv::Rect full(0, 0, bgr.cols, bgr.rows);
   const Eigen::Vector3d cam_c = solver.camera_center_in_world();
 
-  // ---- 1. 推进虚拟弹丸，生成 ROI（每发每帧只算一次 sim_pos，避免重复 RK4）----
+  // ---- 1. 推进虚拟弹丸，生成 ROI（每发每帧只算一次 eval_flight，避免重复 RK4）----
   struct Live
   {
     Shot * s;
-    Eigen::Vector3d P;
+    FlightEval eval;
+    Eigen::Vector3d P;  // 成像时刻瞬时参考系 {W_{t_img}} 中的预测位置
+    double d_cam = 0.0;
     cv::Point2f px;
   };
   std::vector<Live> live;
@@ -434,17 +532,26 @@ void AimCorrector::update(const cv::Mat & bgr, Clock::time_point t_img, const So
   for (auto it = shots_.begin(); it != shots_.end();) {
     Shot & s = *it;
     const double t = seconds(t_img - s.t_fire);
-    const Eigen::Vector3d P = sim_pos(s, std::max(0.0, t));
-    const double flown = (P - s.p0).head<2>().norm();
-    if (t > max_flight_ || P.z() < -2.0 || flown > s.stop_range) {
+    const double t_pos = std::max(0.0, t);
+    const FlightEval eval = eval_flight(s, t_pos);
+    const Eigen::Vector3d delta_b =
+      poses_.empty() ? Eigen::Vector3d(s.v_base * t_pos)
+                     : integrate_displacement_locked(s.t_fire, t_img);
+    const Eigen::Vector3d p0_rel = s.p0 - delta_b;
+    const Eigen::Vector3d P_pred_rel = p0_rel + eval.q;
+    const double flown = eval.q.head<2>().norm();
+    if (t > max_flight_ || P_pred_rel.z() < -2.0 || flown > s.stop_range) {
       finalize(s);
       it = shots_.erase(it);
       continue;
     }
     s.has_match = false;
+    const double d_cam = (P_pred_rel - cam_c).norm();
     cv::Point2f px;
-    if (t >= 0 && (P - s.p0).norm() >= min_range_ && solver.world2pixel(P, px) && full.contains(px)) {
-      live.push_back({&s, P, px});
+    if (
+      t >= 0 && eval.q.norm() >= min_range_ && d_cam >= 0.2 &&
+      solver.world2pixel(P_pred_rel, px) && full.contains(px)) {
+      live.push_back({&s, eval, P_pred_rel, d_cam, px});
       const int g = int(gate_px_);
       rois.emplace_back(int(px.x) - g, int(px.y) - g, 2 * g, 2 * g);
     }
@@ -458,33 +565,84 @@ void AimCorrector::update(const cv::Mat & bgr, Clock::time_point t_img, const So
     det_.feed(bgr, solver.R_camera2world(), solver.camera_matrix(), rois, matched_prev_);
   matched_prev_.clear();
 
-  // ---- 3. 配对（每个检测只用一次，按距离贪心）----
+  // ---- 3. 配对（每个检测只用一次，按距离贪心；保守视半径上限门控）----
+  const double f_avg = 0.5 * (solver.fx() + solver.fy());
   std::vector<bool> used(last_blobs_.size(), false);
   for (auto & l : live) {
+    const double r_geo = f_avg * 0.0085 / std::max(0.5, l.d_cam);
+    const double r_max = std::max(6.0, 2.5 * r_geo + 4.0);
     int best = -1;
     double best_d = gate_px_;
     for (size_t i = 0; i < last_blobs_.size(); ++i) {
       if (used[i]) continue;
+      if (last_blobs_[i].radius > r_max) continue;
       const double d = cv::norm(last_blobs_[i].center - l.px);
       if (d < best_d) best_d = d, best = int(i);
     }
     if (best < 0) continue;
+
+    // 相机单位射线切平面残差 + 2×2 灵敏度矩阵解耦 (ey, ep) = (yaw_obs - yaw_pred, pitch_obs - pitch_pred)
+    const Eigen::Vector3d cam_to_p = l.P - cam_c;
+    const double d_cam = cam_to_p.norm();
+    if (d_cam < 0.2) continue;
+    const Eigen::Vector3d n_pred = cam_to_p / d_cam;
+    const Eigen::Vector3d n_obs = solver.pixel2world_dir(last_blobs_[best].center).normalized();
+    const double c_dot = std::clamp(n_pred.dot(n_obs), -1.0, 1.0);
+    const double s_cross = n_pred.cross(n_obs).norm();
+    // 拒绝反向半球 / 对跖点奇异射线，防止球面 Log 退化为零残差
+    if (!std::isfinite(c_dot) || !std::isfinite(s_cross) || c_dot <= 0.0) continue;
+
+    int min_idx = 0;
+    n_pred.cwiseAbs().minCoeff(&min_idx);
+    Eigen::Vector3d axis = Eigen::Vector3d::Zero();
+    axis(min_idx) = 1.0;
+    const Eigen::Vector3d u1 = (axis - axis.dot(n_pred) * n_pred).normalized();
+    const Eigen::Vector3d u2 = n_pred.cross(u1);
+    Eigen::Matrix<double, 3, 2> U_n;
+    U_n.col(0) = u1;
+    U_n.col(1) = u2;
+
+    const double log_scale =
+      (s_cross > 1e-8) ? (std::atan2(s_cross, c_dot) / s_cross) : (1.0 + s_cross * s_cross / 6.0);
+    const Eigen::Vector2d y = log_scale * (U_n.transpose() * (n_obs - c_dot * n_pred));
+
+    const double cp = std::cos(l.s->pitch), sp = std::sin(l.s->pitch);
+    const double cy = std::cos(l.s->yaw), sy = std::sin(l.s->yaw);
+    Eigen::Matrix<double, 3, 2> E;
+    E.col(0) = Eigen::Vector3d(-cp * sy, cp * cy, 0.0);
+    E.col(1) = Eigen::Vector3d(-sp * cy, -sp * sy, cp);
+
+    const Eigen::Matrix2d H = (1.0 / d_cam) * U_n.transpose() * (l.eval.A * l.s->v0 * E);
+    if (!H.allFinite()) continue;
+    const double h_scale = H.cwiseAbs().maxCoeff();
+    if (!(h_scale > 1e-9)) continue;
+    // 归一化 2x2 奇异值门控：同时拦截病态条件数 (rcond < 0.05) 与极低绝对可观测度 (smin < 0.05)
+    const Eigen::Matrix2d G = H / h_scale;
+    const double a_norm = G.squaredNorm();
+    const double b_det = std::abs(G.determinant());
+    const double disc = std::max(0.0, a_norm * a_norm - 4.0 * b_det * b_det);
+    const double smax = std::sqrt(0.5 * (a_norm + std::sqrt(disc)));
+    const double smin = (smax > 1e-12) ? (b_det / smax) : 0.0;
+    if (smin < 0.05 * smax || h_scale * smin < 0.05) continue;
+    const double det = H.determinant();
+    Eigen::Matrix2d H_inv;
+    H_inv << H(1, 1), -H(0, 1), -H(1, 0), H(0, 0);
+    H_inv /= det;
+    const Eigen::Vector2d delta_beta = H_inv * y;
+    if (!delta_beta.allFinite() || std::abs(delta_beta(0)) > 0.35 || std::abs(delta_beta(1)) > 0.35)
+      continue;
+
     used[best] = true;
     matched_prev_.push_back(last_blobs_[best]);
 
-    // 观测弹丸放到与虚拟弹丸相同的相机距离上，比较“从出膛点 p0 看过去”的角度
-    const Eigen::Vector3d dir = solver.pixel2world_dir(last_blobs_[best].center);
-    const Eigen::Vector3d O = cam_c + (l.P - cam_c).norm() * dir;
-    const Eigen::Vector3d dO = O - l.s->p0;
-    const Eigen::Vector3d dP = l.P - l.s->p0;
-    const double ey = tools::limit_rad(std::atan2(dO.y(), dO.x()) - std::atan2(dP.y(), dP.x()));
-    const double ep =
-      std::atan2(dO.z(), dO.head<2>().norm()) - std::atan2(dP.z(), dP.head<2>().norm());
+    const double ey = delta_beta(0);
+    const double ep = delta_beta(1);
+    const double range = l.eval.q.norm();
     l.s->errs.emplace_back(ey, ep);
-    if (!crop_dir_.empty() && crops_saved_ < 60 && (l.P - l.s->p0).norm() > 2.0) {
-      constexpr int H = 24, Z = 12;
+    if (!crop_dir_.empty() && crops_saved_ < 60 && range > 2.0) {
+      constexpr int H_CROP = 24, Z = 12;
       const cv::Point c0(cvRound(last_blobs_[best].center.x), cvRound(last_blobs_[best].center.y));
-      const cv::Rect r(c0.x - H, c0.y - H, 2 * H, 2 * H);
+      const cv::Rect r(c0.x - H_CROP, c0.y - H_CROP, 2 * H_CROP, 2 * H_CROP);
       if ((r & full) == r) {
         cv::Mat big;
         cv::resize(bgr(r), big, cv::Size(), Z, Z, cv::INTER_NEAREST);
@@ -501,18 +659,18 @@ void AimCorrector::update(const cv::Mat & bgr, Clock::time_point t_img, const So
           "range={:.2f}",
           l.s->id, l.s->errs.size(), last_blobs_[best].center.x, last_blobs_[best].center.y, l.px.x,
           l.px.y, last_blobs_[best].center.x - l.px.x, last_blobs_[best].center.y - l.px.y,
-          last_blobs_[best].radius, dP.norm());
+          last_blobs_[best].radius, range);
         ++crops_saved_;
       }
     }
     if (dump_.is_open())
-      dump_ << l.s->id << ',' << seconds(t_img - l.s->t_fire) << ',' << dP.norm() << ',' << ey * R2D
+      dump_ << l.s->id << ',' << seconds(t_img - l.s->t_fire) << ',' << range << ',' << ey * R2D
             << ',' << ep * R2D << ',' << dbg_seq_ << ',' << last_blobs_[best].center.x << ','
             << last_blobs_[best].center.y << ',' << l.px.x << ',' << l.px.y << ','
             << l.P.x() + dbg_odom_.x() << ',' << l.P.y() + dbg_odom_.y() << ','
             << l.P.z() + dbg_odom_.z() << '\n';
     l.s->obs_px.push_back(last_blobs_[best].center);
-    l.s->max_range = std::max(l.s->max_range, dP.norm());
+    l.s->max_range = std::max(l.s->max_range, range);
     l.s->has_match = true;
     l.s->match_obs = last_blobs_[best].center;
     l.s->match_sim = l.px;
@@ -672,22 +830,28 @@ void AimCorrector::draw(cv::Mat & img, const Solver & solver, Clock::time_point 
   for (const auto & r : last_rois_) cv::rectangle(img, r, {90, 90, 90}, 1);
   for (const auto & s : shots_) {
     const double t = seconds(t_img - s.t_fire);
-    // 用出膛时缓存的弹道点画折线（青），不再每帧重复 RK4
+    const double t_pos = std::max(0.0, t);
+    const Eigen::Vector3d delta_b =
+      poses_.empty() ? Eigen::Vector3d(s.v_base * t_pos)
+                     : integrate_displacement_locked(s.t_fire, t_img);
+    const Eigen::Vector3d p0_rel = s.p0 - delta_b;
+    // 用出膛时缓存的弹道点画折线（青），减去底盘位移 Δb 并叠加出膛携带速度 v_base * tt
     if (s.traj_cache.size() >= 2) {
       std::vector<cv::Point> pts;
       pts.reserve(s.traj_cache.size());
       for (const auto & [tt, rz] : s.traj_cache) {
         if (rz.x() < 0.3) continue;  // 枪口附近视野外/视差大（同 draw_ballistic）
         cv::Point2f pxc;
-        if (solver.world2pixel(
-              Eigen::Vector3d(rz.x() * std::cos(s.yaw), rz.x() * std::sin(s.yaw), s.p0.z() + rz.y()),
-              pxc))
-          pts.emplace_back(pxc);
+        const Eigen::Vector3d p_rel =
+          p0_rel +
+          Eigen::Vector3d(rz.x() * std::cos(s.yaw), rz.x() * std::sin(s.yaw), rz.y()) +
+          s.v_base * tt;
+        if (solver.world2pixel(p_rel, pxc)) pts.emplace_back(pxc);
       }
       if (pts.size() >= 2) cv::polylines(img, pts, false, {255, 255, 0}, 1, cv::LINE_AA);
     }
     cv::Point2f px;
-    if (t >= 0 && solver.world2pixel(sim_pos(s, t), px)) {
+    if (t >= 0 && solver.world2pixel(p0_rel + eval_flight(s, t).q, px)) {
       cv::circle(img, px, 5, {0, 255, 255}, 2, cv::LINE_AA);  // 黄：虚拟弹丸当前位置
       cv::putText(
         img, std::to_string(s.id), px + cv::Point2f(7, -7), cv::FONT_HERSHEY_SIMPLEX, 0.5,

@@ -1,0 +1,168 @@
+enemy_color: "red"
+# enemy_color: "blue"
+
+# 重装机器人（42mm 大弹丸，Orin NX）配置模板
+# 基于 standard3.yaml (Orin NX 基线) 创建，标有 TODO 的项须实车标定后替换。
+
+#####-----神经网络参数-----#####
+yolo_name: yolov5
+classify_model: assets/tiny_resnet.onnx
+yolo11_model_path: assets/yolo11.xml
+trt_engine_path: assets/yolov5_nms.fp16.engine   # Orin NX 本机生成，不可跨机复用
+yolov8_model_path: assets/yolov8.xml
+yolov5_model_path: assets/yolov5.xml
+device: CPU
+min_confidence: 0.65
+vote_frames: 5            # 识别平滑：最近 N 帧多数票（0=关闭）
+use_traditional: true
+
+#####-----ROI-----#####
+roi:
+  x: 420
+  y: 50
+  width: 600
+  height: 600
+
+use_roi: false
+
+#####-----传统方法参数-----#####
+threshold: 110
+max_angle_error: 45 # degree
+min_lightbar_ratio: 1.5
+max_lightbar_ratio: 20
+min_lightbar_length: 8
+min_armor_ratio: 1
+max_armor_ratio: 5
+max_side_ratio: 1.5
+max_rectangular_error: 25 # degree
+
+#####-----tracker参数-----#####
+min_detect_count: 5
+max_temp_lost_count: 15
+outpost_max_temp_lost_count: 75
+use_uvl_ekf: true         # 图像平面 UVL+深度差 多观测联合更新与图像空间匹配
+use_focus_roi: true       # 基于整车状态先验的动态聚焦 ROI（丢帧自动扩回全图）
+use_adaptive_spin_q: true # 门控自适应角加速度过程噪声
+ekf_measurement_noise:
+  enabled: true
+  variance_scale: 1.0
+  uv_floor_px: 3.00
+  uv_scale: 0.040
+  length_floor_px: 3.50
+  length_scale: 0.090
+  angle_floor_rad: 0.080
+  angle_endpoint_sigma_px: 2.50
+  angle_min_rad: 0.030
+  angle_max_rad: 0.420
+  angle_min_length_px: 8.0
+  diff_sigma_m: 0.045
+
+#####-----aimer参数-----#####
+yaw_offset: 0.0               # degree (TODO: 实车静止靶标定)
+pitch_offset: 0.0             # degree (TODO: 实车静止靶标定)
+comming_angle: 55             # degree
+leaving_angle: 20             # degree
+decision_speed: 7             # rad/s
+high_speed_delay_time: 0.000  # s
+low_speed_delay_time: 0.000   # s
+
+#####-----shooter参数-----#####
+first_tolerance: 3            # 近距离射击容差，degree
+second_tolerance: 2           # 远距离射击容差，degree
+judge_distance: 2             # 距离判断阈值
+auto_fire: true               # 是否由自瞄控制射击
+
+camera_name: "hikrobot"
+exposure_ms: 3.0
+frame_rate: 150               # TODO: 按重装相机实测上限调整
+gain: 16.9
+vid_pid: "2bdf:0001"
+
+R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+
+# TODO: 替换重装相机内参标定结果
+camera_matrix: [1842.970060, 0.0, 667.992169, 0.0, 1841.196709, 545.179238, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.05070821, -0.00278745, -0.00162322, -0.00261598, 0.0]
+
+# TODO: 替换重装手眼标定与 CAD 平移（摩擦轮出口至相机光心）
+R_camera2gimbal: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+t_camera2gimbal: [0.0, 0.0, 0.0]
+
+#####-----cboard参数-----#####
+quaternion_canid: 0x100
+bullet_speed_canid: 0x101
+send_canid: 0xff
+can_interface: "can0"
+
+#####-----gimbal参数-----#####
+com_port: "/dev/ttyACM0"
+pitch_up_positive: true
+pitch_min_deg: -20.0          # TODO: 实测重装 Pitch 机械下限 (deg)
+pitch_max_deg: 30.0           # TODO: 实测重装 Pitch 机械上限 (deg)
+# TODO: 按重装 IMU 安装方向确认
+R_gimbal2imu: [1, 0, 0, 0, 0, 1, 0, -1, 0]
+use_euler_q: true
+camera_latency_ms: 4.0        # TODO: 实车标定 camera_latency_ms
+zero_vel_ff: false
+yaw_kp: 0
+yaw_kd: 0
+pitch_kp: 0
+pitch_kd: 0
+
+#####-----planner (42mm 大弹丸)-----#####
+bullet_radius: 0.0            # m，保守按弹丸中心命中计（42mm 物理半径为 0.021m，但擦边法向冲量不足易不触发，不外扩）
+default_bullet_speed: 15.0    # m/s，异常弹速回退默认值（TODO: 对齐重装实测初速）
+muzzle_z_offset: 0.0          # m（TODO: 实测 Pitch 轴至 42mm 炮口垂直偏移）
+# 42mm 二次空气阻力系数 k1 = 0.5 * rho * Cd * A / m (m^-1)
+# 参考估算: rho=1.225, Cd=0.47, d=0.042 (A=1.385e-3 m^2), m≈0.041 kg -> k1≈0.0097
+# TODO: 结合 42mm 实测质量与多距离落点标定最终值
+air_k: 0.0097
+
+# 42mm 单发成本高（1 发 = 10 发 17mm）、拨弹/冷启动延迟较长：
+# TODO: 实车标定热态/冷启动发弹延迟与抖动
+fire_latency_s: 0.025         # s (TODO: 实车标定)
+fire_cold_latency_s: -1.0     # s (TODO: 实测冷启动首弹延迟后启用三态锁存)
+fire_delay_jitter_s: 0.005    # s
+gun_sigma_yaw_deg: 0.25       # deg (TODO: 实测 42mm 散布)
+gun_sigma_pitch_deg: 0.25     # deg (TODO: 实测 42mm 散布)
+
+# 2027 规则：42mm 最小检测间隔 200ms（理论上限 5 Hz）
+min_fire_rate_hz: 1.0
+max_fire_rate_hz: 4.0
+fire_dp_cooldown_s: 0.20      # s，对齐 42mm 最小检测间隔 200ms
+
+# 三层概率火控：42mm 单发成本高，建议默认阈值高于步兵
+fire_prob_thresh: 0.65
+fire_prob_thresh_far: 0.78
+fire_prob_dist_near: 4.0
+fire_prob_dist_far: 6.0
+outpost_fire_prob_thresh: 0.60
+outpost_max_fire_angle: 60    # degree
+
+shoot_offset: 0
+fire_thresh: 0.0035
+fire_margin: 0.62
+max_fire_angle: 35            # degree
+
+# TODO: 重装大惯量云台需重新辨识并整定 MPC 权重与加速度上限
+max_yaw_acc: 120.0            # rad/s^2
+Q_yaw: [6.25e6, 625.0]
+R_yaw: [1]
+gimbal_yaw_wn: 0.0
+gimbal_yaw_zeta: 0.6
+Q_yaw_plant: [40.0, 0.08]
+R_yaw_plant: [2.5]
+max_yaw_cmd_offset: 0.14
+
+max_pitch_acc: 100.0          # rad/s^2
+Q_pitch: [9e6, 0]
+R_pitch: [1]
+gimbal_pitch_wn: 0.0
+gimbal_pitch_zeta: 0.9
+
+#####-----buff_detector参数-----#####
+model: "assets/yolo11_buff_int8.xml"
+
+#####-----buff_aimer参数-----#####
+fire_gap_time: 0.700          # s
+predict_time: 0.120           # s

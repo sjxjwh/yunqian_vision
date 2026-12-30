@@ -478,15 +478,35 @@ impl FrameLayout {
                 FrameEncoding::Rgb8 {
                     source: ColorOrder::Rgba,
                 } => {
-                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
-                        pixel.copy_from_slice(&texel[..3]);
+                    let mut src = row.chunks_exact(16);
+                    let mut dst = out_row.chunks_exact_mut(12);
+                    for (s, d) in src.by_ref().zip(dst.by_ref()) {
+                        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                        d[3] = s[4]; d[4] = s[5]; d[5] = s[6];
+                        d[6] = s[8]; d[7] = s[9]; d[8] = s[10];
+                        d[9] = s[12]; d[10] = s[13]; d[11] = s[14];
+                    }
+                    for (texel, pixel) in src.remainder().chunks_exact(4).zip(dst.into_remainder().chunks_exact_mut(3)) {
+                        pixel[0] = texel[0];
+                        pixel[1] = texel[1];
+                        pixel[2] = texel[2];
                     }
                 }
                 FrameEncoding::Rgb8 {
                     source: ColorOrder::Bgra,
                 } => {
-                    for (texel, pixel) in row.chunks_exact(4).zip(out_row.chunks_exact_mut(3)) {
-                        pixel.copy_from_slice(&[texel[2], texel[1], texel[0]]);
+                    let mut src = row.chunks_exact(16);
+                    let mut dst = out_row.chunks_exact_mut(12);
+                    for (s, d) in src.by_ref().zip(dst.by_ref()) {
+                        d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+                        d[3] = s[6]; d[4] = s[5]; d[5] = s[4];
+                        d[6] = s[10]; d[7] = s[9]; d[8] = s[8];
+                        d[9] = s[14]; d[10] = s[13]; d[11] = s[12];
+                    }
+                    for (texel, pixel) in src.remainder().chunks_exact(4).zip(dst.into_remainder().chunks_exact_mut(3)) {
+                        pixel[0] = texel[2];
+                        pixel[1] = texel[1];
+                        pixel[2] = texel[0];
                     }
                 }
             }

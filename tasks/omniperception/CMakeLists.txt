@@ -1,13 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
-if(NOT OpenVINO_DIR)
-  set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake")
-endif()
-
-find_package(OpenVINO REQUIRED COMPONENTS Runtime)
-
 add_library(omniperception OBJECT 
     decider.cpp
     perceptron.cpp
 )
-target_link_libraries(omniperception openvino::runtime)
+if(OpenVINO_FOUND)
+  target_compile_definitions(omniperception PUBLIC SP_WITH_OPENVINO)
+  target_link_libraries(omniperception openvino::runtime)
+endif()

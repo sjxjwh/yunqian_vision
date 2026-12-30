@@ -34,6 +34,11 @@ max_armor_ratio: 5
 max_side_ratio: 1.5
 max_rectangular_error: 25
 
+# 仿真小装甲板外壳 0.135m，但 vehicle.glb 实际渲染灯条中心距 0.13035m (-3.44%)、灯条长 0.05557m (-0.77%)。
+# 实车 standard3/4 保持默认 0.135/0.056m，待卡尺实测灯条中心距后再填实车 YAML。
+small_armor_width: 0.13035
+lightbar_length: 0.05557
+
 #####-----tracker参数-----#####
 min_detect_count: 5
 max_temp_lost_count: 15
@@ -46,15 +51,30 @@ iae_gain: 1.8
 q_xy_max: 160.0
 q_w_max: 320.0
 ou_lambda: 2.0
-spin_alpha_lookahead_gain: 0.35
+spin_alpha_lookahead_gain: 0.75
 use_harmonic_predictor: true
 harmonic_omega_lag_s: 0.045
 use_trans_predictor: true
 trans_mu_ground: 0.90
 trans_burst_factor: 1.80
-trans_tau_a: 0.40
-trans_pos_lag_s: 0.0
+trans_tau_a: 0.15
+trans_pos_lag_s: 0.025
 trans_enable_harmonic: true
+ekf_measurement_noise:
+  enabled: true
+  variance_scale: 1.0
+  uv_floor_px: 2.20
+  uv_scale: 0.030
+  length_floor_px: 2.50
+  length_scale: 0.070
+  angle_floor_rad: 0.060
+  angle_endpoint_sigma_px: 2.00
+  angle_min_rad: 0.020
+  angle_max_rad: 0.400
+  angle_min_length_px: 8.0
+  diff_sigma_m: 0.035
+iae_tau_down_xy: 0.08
+iae_tau_down_w: 0.16
 
 #####-----aimer参数-----#####
 yaw_offset: 0
@@ -75,11 +95,10 @@ auto_fire: true
 #####-----planner参数-----#####
 use_planner: true
 muzzle_z_offset: 0.097 # m，仿真炮口相对云台原点的高度差
-# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：daedalus 仿真 .sim/run/config.toml 开启
-# [projectile.aerodynamics]（rho=1.225, Cd=0.22516, d=0.017, m=0.0032）-> k1=0.0098，
-# 物理二次阻力 F=-k*|v|*v，与视觉 Trajectory3D 同构；实车 17mm 弹丸 Cd=0.47 对应 0.02043。
-# 之前误填 0.0：AimCorrector 虚拟弹丸按无阻力飞，8m 落点偏差约 26mm/0.19°，闭环被模型系统误差污染。
-air_k: 0.0098
+# 空气阻力系数 k1 = 0.5*rho*Cd*A/m (m^-1)：daedalus 仿真 .sim/run/config.toml 已对齐实车 17mm 弹丸
+# [projectile.aerodynamics]（rho=1.225, Cd=0.47, d=0.017, m=0.0032）-> k1=0.02043，
+# 与 configs/standard3.yaml 一致；物理二次阻力 F=-k*|v|*v，与视觉 Trajectory3D 同构。
+air_k: 0.02043
 fire_thresh: 0.005
 shoot_offset: 2
 fire_margin: 0.85
@@ -88,22 +107,23 @@ max_fire_angle: 55 # degree
 # 默认档（Normal）：近中距 (<=4.2m) 0.55 兼顾高命中与高输出，远距 (>=5.8m) 抬升至 0.72 默认省弹保命中率；
 # 电控上传高 DPS 标志位（ForceBurst）后跳过远距抬升并统一降阈至 0.35 进入不分远近的高 DPS 压制模式。
 fire_prob_thresh: 0.55
-fire_prob_thresh_far: 0.72
+fire_prob_thresh_far: 0.58
 fire_prob_dist_near: 4.2
 fire_prob_dist_far: 5.8
-# 前哨站最大 DPS 专用火控（固定建筑匀速 2.51 rad/s，不走远距 Peek 抬升与四板步兵 MLP）
+# 前哨站最大 DPS 专用火控（固定建筑匀速 2.51 rad/s，不走远距 Peek 抬升）
 outpost_fire_prob_thresh: 0.45
 outpost_max_fire_angle: 70 # degree
-# 原 Layer 3 残差 MLP 权重基于旧版保守 P_phys 训练，启用会抵消新版斜投影远距省弹校准；重训前默认关闭
-use_fire_mlp: false
 # 机械组可保证 5m 静止散布在单块小装甲板内 (3σ <= 67.5mm -> σ <= 0.25°)，默认先验 0.20°；开启 AimCorrector 后由实测散布自动 EMA 更新
 gun_sigma_yaw_deg: 0.20
 gun_sigma_pitch_deg: 0.20
 fire_delay_jitter_s: 0.005
+# 车体系前瞻位移过程噪声法向/切向方差比（R_WB diag(1,1,alpha) R_WB^T；1.0 退化为各向同性，兼容舵轮/全向轮/轮腿与斜坡）。
+# 0.15 保留 38.7% 法向标准差，兼顾轮腿俯仰/坡顶曲率安全裕度与远距 Z 向校准；实车 standard3/4 默认保持 1.0 待坡道回放验证。
+disp_q_normal_ratio: 0.15
 # 开火决策到弹丸真正出膛的确定性延迟 (s)：判据按出膛时刻评估目标位置（小陀螺切向 ~1.5 m/s，10 ms ≈ 1.6 cm ≈ 0.24 板半宽）。
 # 仿真 3 m 小陀螺扫描：0 -> 命中 88.7% / 9.04 命中/s；0.015 -> 95.9% / 9.90；0.025 -> 98.6% / 9.29（落点偏移过零）；>=0.035 开火窗口过窄。
 # 不设置或 0 保持旧行为；实机需单独标定（串口 + 下位机发弹延迟），不要直接照搬。
-fire_latency_s: 0.025
+fire_latency_s: 0.015
 # 单块装甲板防吞弹建议射频区间 (Hz)：2027 17mm 最小检测间隔 50ms (20Hz)，工程保守 10Hz 防吞弹；换板或强制爆发时直接给上限
 min_fire_rate_hz: 6.0
 max_fire_rate_hz: 10.0
@@ -112,6 +132,18 @@ max_fire_rate_hz: 10.0
 max_yaw_acc: 180.0
 Q_yaw: [6.25e6, 625.0]
 R_yaw: [1]
+yaw_motor_tn:
+  enabled: true
+  inertia: 0.0146
+  tau_peak: 6.0
+  omega_corner: 12.0
+  omega_max: 22.0
+  tau_c: 0.08
+  viscous_B: 0.01
+  omega_eps: 0.2
+  eta: 0.85
+  tau_reserve: 0.30
+  omega_base_err: 0.5
 # 双边零相位平滑器下高速段（|omega_rel| >= 0.8 rad/s）按 45° 解析切板（高 DPS / 低跟踪 RMS）；设 false 退回迟滞切板
 analytic_zero_phase_switch: true
 max_pitch_acc: 100
@@ -126,8 +158,8 @@ gimbal_pitch_zeta: 1.121
 
 #####-----仿真相机-----#####
 # 仿真默认 1440x1080、垂直视场角 45°，由 compute_camera_intrinsics 算出。
-# 与 .sim/run/config.toml 中 [projectile].speed = 25.0 对齐。
-bullet_speed: 25
+# 与 .sim/run/config.toml 中 [projectile].speed = 23.0 对齐（预留 2 m/s 防超速余量）。
+bullet_speed: 23.0
 
 # 仿真云台与 IMU 体轴重合，单位阵即可。
 R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
@@ -140,10 +172,10 @@ R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
 # 缺省 [1,0,0,0] 表示不修正，实机走 cboard，不读取这一项。
 pose_correction: [0.976296, 0, 0.216440, 0]
 
-# 内参：已切换为三号步兵无损 PNG 标定值（配合下方 sim_camera_model.enabled: true 使用）；
+# 内参：已切换为三号步兵 2026-12-26 无损标定值（对齐 configs/standard3.yaml，配合 sim_camera_model.enabled: true 使用）；
 # 仿真原始针孔内参 [1304.673, 0, 720, 0, 1304.673, 540, 0, 0, 1] 保存在 sim_camera_model.sim_camera_matrix。
-camera_matrix: [1809.070395, 0.0, 710.860123, 0.0, 1806.340519, 533.309165, 0.0, 0.0, 1.0]
-distort_coeffs: [-0.05226311, -0.06683318, -0.00312159, 0.00145638, 0.0]
+camera_matrix: [1842.970060, 0.0, 667.992169, 0.0, 1841.196709, 545.179238, 0.0, 0.0, 1.0]
+distort_coeffs: [-0.05070821, -0.00278745, -0.00162322, -0.00261598, 0.0]
 
 # 云台修正后，这里要填“相机光学系 -> 真云台系”的旋转，不再是仿真 tf 里的
 # camera_link。仿真相机相对真云台是 Rx(+25°)（炮口 Rx(-65°) 再叠 90° 相机朝向），
@@ -177,16 +209,16 @@ sim_camera_model:
   enable_geometry: true
   # 仿真器原始针孔内参（1440x1080, fov_y=45°）
   sim_camera_matrix: [1304.673, 0, 720, 0, 1304.673, 540, 0, 0, 1]
-  # 复现目标（三号步兵无损 PNG 6 姿态 ChArUco 标定真值，CALIB_FIX_K3 RMSE=0.647 px）；
+  # 复现目标（三号步兵 2026-12-26 自动摆姿静止标定板无损标定真值，CALIB_FIX_K3 RMSE=0.4856 px，对齐 configs/standard3.yaml）；
   # 省略时默认取顶层 camera_matrix / distort_coeffs
-  true_camera_matrix: [1809.070395, 0.0, 710.860123, 0.0, 1806.340519, 533.309165, 0.0, 0.0, 1.0]
-  true_distort_coeffs: [-0.05226311, -0.06683318, -0.00312159, 0.00145638, 0.0]
+  true_camera_matrix: [1842.970060, 0.0, 667.992169, 0.0, 1841.196709, 545.179238, 0.0, 0.0, 1.0]
+  true_distort_coeffs: [-0.05070821, -0.00278745, -0.00162322, -0.00261598, 0.0]
   # 安装旋转扰动 [roll, pitch, yaw] (deg)，用于模拟手眼旋转外参误差
   R_perturb_deg: [0.0, 0.0, 0.0]
 
   # 光学与传感器退化（由 tools/eval_sim_camera_charuco.py 对照三号步兵无损实拍拟合）
   enable_motion_blur: true
-  exposure_ms: 4.0            # 对齐三号步兵 exposure_ms
+  exposure_ms: 3.0            # 对齐三号步兵 2026-12-26 exposure_ms
   max_motion_blur_px: 35.0
   gaussian_blur_sigma: 1.30   # 2m 作战距离实测镜头 MTF 模糊 (px)
   vignette_strength: 0.12     # 四角暗角衰减比例 [0, 1)
@@ -197,7 +229,7 @@ sim_camera_model:
   shot_noise_k: 0.0343        # 实测散粒噪声系数（Var = read^2 + shot_k * I）
 
   # 时序与帧率
-  target_fps: 100.0           # 对齐三号步兵 100 FPS（配合 preview=false 高帧率仿真 + 绝对周期网格稳锁 100.0 Hz）
+  target_fps: 150.0           # 对齐三号步兵 2026-12-26 frame_rate=150（若本机渲染吃不满则回退 100.0）
   timestamp_offset_ms: -2.0   # 曝光中点偏移 (ms)
   timestamp_jitter_ms: 0.4    # 时间戳随机抖动标准差 (ms)
   seed: 0                     # 0=随机，非 0=可复现
@@ -221,6 +253,8 @@ sim_gimbal_model:
     peak_torque_nm: 12.5      # 电机峰值扭矩 (N*m)
     rated_speed_rpm: 120.0    # 电机额定转速 (rpm)
     no_load_speed_rpm: 200.0  # 电机空载转速 (rpm)
+    omega_corner_radps: 12.0  # 四象限 T-N 拐点相对角速度 (rad/s)
+    omega_max_radps: 22.0     # 四象限 T-N 空载相对角速度 (rad/s)
     max_vel_ref_radps: 16.5   # 对齐 yaw_reference_config.MaxVelocityRadps
     max_acc_ref_radps2: 210.0 # 对齐 yaw_reference_config.MaxAccelerationRadps2
     lqr_gain: [24.00, 0.96, 0.0, 120.00]  # 对齐 gimbal.c 500 Hz LQI 增益
@@ -251,3 +285,29 @@ sim_gimbal_model:
     leso_bandwidth_radps: 18.0
     leso_max_comp_nm: 2.0
     enable_50hz_notch: false
+
+#####-----仿真指令下发与发弹延迟抖动模型（默认关闭，零回归）-----#####
+# 也可通过环境变量覆盖（便于扫描脚本免改 YAML）：
+#   SIM_CMD_DELAY_MS / SIM_CMD_JITTER_MS / SIM_CMD_SPIKE_PROB / SIM_CMD_SPIKE_MS
+#   SIM_FIRE_DELAY_MS / SIM_FIRE_COLD_DELAY_MS / SIM_FIRE_COLD_IDLE_MS
+#   SIM_FIRE_STOP_DELAY_MS / SIM_FIRE_JITTER_MS
+#   SIM_FIRE_UNIFORM_MS / SIM_FIRE_SPIKE_PROB / SIM_FIRE_SPIKE_MS / SIM_DELAY_SEED
+sim_delay_model:
+  enabled: false
+  # 指令下发链路（视觉 PC -> 下位机云台控制器）
+  cmd_delay_ms: 0.0        # 固定单向延迟 (ms)
+  cmd_jitter_ms: 0.0       # 高斯抖动标准差 (ms)
+  cmd_spike_prob: 0.0      # 重尾尖峰概率 [0, 1)
+  cmd_spike_ms: 0.0        # 尖峰附加延迟 (ms)
+  # 发弹链路（fire_advice 边沿 -> 弹丸出膛）
+  # 参考实车：standard4 首发出膛均值 79ms / 中位数 81ms / 拨盘抖动 ~15ms；
+  #          standard3 10Hz 稳态连发 ~26ms
+  fire_delay_ms: 0.0         # 热态持续连发上升沿 (0->1) 基础延迟 (ms)
+  fire_cold_delay_ms: -1.0   # 停转后冷启动首弹 (0->1) 基础延迟 (ms)；<0 表示复用 fire_delay_ms
+  fire_cold_idle_ms: 120.0   # 停火超过该阈值后判定为冷启动 (ms)
+  fire_stop_delay_ms: -1.0   # 下降沿 (1->0) 延迟 (ms)；<0 表示复用 fire_delay_ms
+  fire_jitter_ms: 0.0      # 边沿高斯抖动标准差 (ms)
+  fire_uniform_ms: 0.0     # 上升沿均匀相位分布宽度 T_u (ms)，如 10Hz 拨盘齿距 100ms
+  fire_spike_prob: 0.0     # 上升沿重尾尖峰概率 [0, 1)
+  fire_spike_ms: 0.0       # 上升沿尖峰附加延迟 (ms)
+  seed: 2027001            # 固定种子便于 A/B 可复现扫描

@@ -56,12 +56,14 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   S = 0.5 * (S + S.transpose());
 
   Eigen::LDLT<Eigen::MatrixXd> ldlt(S);
+  bool s_regularized = false;
   if (
     ldlt.info() != Eigen::Success || !ldlt.isPositive() ||
     ldlt.vectorD().minCoeff() <= 1e-12) {
     const double eps = 1e-9 * std::max(1.0, S.trace() / std::max<Eigen::Index>(1, z.size()));
     S.diagonal().array() += eps;
     ldlt.compute(S);
+    s_regularized = true;
   }
 
   Eigen::VectorXd Sinv_nu = ldlt.solve(innovation);
@@ -77,9 +79,11 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   x = x_add(x_prior, dx);
 
   last_dx = dx;
+  last_innovation = innovation;
   last_K = K;
   last_S = S;
   last_nis = nis;
+  last_S_regularized = s_regularized;
 
   Eigen::LDLT<Eigen::MatrixXd> p_ldlt(P);
   if (

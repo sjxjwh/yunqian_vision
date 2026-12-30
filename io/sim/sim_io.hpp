@@ -14,6 +14,7 @@
 
 #include "io/command.hpp"
 #include "io/sim/sim_camera_model.hpp"
+#include "io/sim/sim_delay_model.hpp"
 #include "io/sim/sim_gimbal_model.hpp"
 #include "io/sim/talos_shm.hpp"
 
@@ -60,9 +61,11 @@ public:
   // 云台在 ROS 世界系的位置，单位米。视觉解算把云台当原点，真值比对时用。
   Eigen::Vector3d gimbal_in_world() const;
 
-  // 底盘在 ROS 世界系的瞬时线速度 (m/s) 与欧拉角 [roll, pitch, yaw] (rad)
+  // 底盘在 ROS 世界系的瞬时线速度 (m/s)、去重力线加速度 (m/s^2) 与欧拉角 [roll, pitch, yaw] (rad)
   Eigen::Vector3d chassis_vel_world() const;
+  Eigen::Vector3d chassis_acc_world() const;
   Eigen::Vector3d chassis_rpy() const;
+  double chassis_wz() const;
 
   uint64_t frame_seq() const;
 
@@ -120,7 +123,7 @@ public:
   void send(
     const Command & command, double distance_m, uint64_t timestamp_ns, double yaw_vel = 0.0,
     double yaw_acc = 0.0, double pitch_vel = 0.0, double pitch_acc = 0.0,
-    std::optional<Eigen::Vector2d> meas_yp = std::nullopt);
+    std::optional<Eigen::Vector2d> meas_yp = std::nullopt, double chassis_wz = 0.0);
 
   // 启用 sim_gimbal_model 且处于控制态时，返回 500 Hz 物理模型当前炮口姿态（无渲染帧量化阶梯）。
   std::optional<Eigen::Vector2d> model_yp() const
@@ -134,6 +137,7 @@ public:
 private:
   talos::ShmClient & client_;
   SimGimbalModel gimbal_model_;
+  SimDelayModel delay_model_;
   bool was_controlling_ = false;
 };
 

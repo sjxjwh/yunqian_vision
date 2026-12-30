@@ -1,7 +1,7 @@
 use avian3d::prelude::{AngularVelocity, LinearVelocity};
 use bevy::prelude::*;
 
-use crate::components::{Controlled, Infantry};
+use crate::components::{Controlled, Infantry, InfantryChassis};
 use crate::config::{MecanumConfig, SimulationConfig};
 
 const NUM_WHEELS: usize = 4;
@@ -55,11 +55,13 @@ pub fn update_chassis_observation(
     mut frame: ResMut<ChassisObservationFrame>,
     mut previous: ResMut<PreviousKinematicState>,
     chassis: Query<
-        (&GlobalTransform, &LinearVelocity, &AngularVelocity),
+        (Entity, &GlobalTransform, &LinearVelocity, &AngularVelocity),
         (With<Infantry>, With<Controlled>),
     >,
+    children_q: Query<&Children>,
+    chassis_data_q: Query<&InfantryChassis>,
 ) {
-    let Ok((chassis_tf, linear_velocity, angular_velocity)) = chassis.single() else {
+    let Ok((root_entity, chassis_tf, linear_velocity, angular_velocity)) = chassis.single() else {
         *frame = ChassisObservationFrame::default();
         *previous = PreviousKinematicState::default();
         return;
@@ -76,7 +78,13 @@ pub fn update_chassis_observation(
     let v_body = Vec2::new(linear_body.x, linear_body.y);
 
     let angular_local_bevy = rotation.inverse() * angular_velocity.0;
-    let gyro_body = bevy_local_to_body(angular_local_bevy);
+    // InfantryChassis rotates kinematically around the parent's +Y axis (EulerRot::YXZ),
+    // which maps directly to body +Z under bevy_local_to_body (right, up, back) -> (fwd, left, up).
+    let chassis_yaw_velocity = children_q
+        .iter_descendants(root_entity)
+        .find_map(|child| chassis_data_q.get(child).ok())
+        .map_or(0.0, |c| c.yaw_velocity);
+    let gyro_body = combine_body_gyro(angular_local_bevy, chassis_yaw_velocity);
     let wz_radps = gyro_body.z;
 
     let (a_body, alpha_z_radps2) = compute_body_acceleration(&previous, v_body, wz_radps, dt_s);
@@ -144,6 +152,12 @@ fn wheel_linear_to_angular(
 
 fn bevy_local_to_body(vector: Vec3) -> Vec3 {
     Vec3::new(-vector.z, -vector.x, vector.y)
+}
+
+fn combine_body_gyro(angular_local_bevy: Vec3, chassis_yaw_velocity: f32) -> Vec3 {
+    let mut gyro_body = bevy_local_to_body(angular_local_bevy);
+    gyro_body.z += chassis_yaw_velocity;
+    gyro_body
 }
 
 fn bevy_to_body_quat(rotation: Quat) -> Quat {
@@ -234,5 +248,59 @@ mod tests {
         approx_eq(accel.x, 0.0);
         approx_eq(accel.y, 0.0);
         approx_eq(alpha, 0.0);
+    }
+
+    #[test]
+    fn combine_body_gyro_adds_kinematic_yaw_velocity_with_matching_sign() {
+        let gyro_pos = combine_body_gyro(Vec3::new(0.1, 0.5, -0.2), 4.9);
+        approx_eq(gyro_pos.x, 0.2);
+        approx_eq(gyro_pos.y, -0.1);
+        approx_eq(gyro_pos.z, 5.4);
+
+        let gyro_neg = combine_body_gyro(Vec3::ZERO, -4.9);
+        approx_eq(gyro_neg.x, 0.0);
+        approx_eq(gyro_neg.y, 0.0);
+        approx_eq(gyro_neg.z, -4.9);
+    }
+
+    #[test]
+    fn update_chassis_observation_reads_descendant_chassis_yaw_velocity() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::robomaster::prelude::{INFANTRY_THREE_CONFIG, Team};
+
+        let mut world = World::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(0.01));
+        world.insert_resource(time);
+        world.insert_resource(SimulationConfig::default());
+        world.insert_resource(ChassisObservationFrame::default());
+        world.insert_resource(PreviousKinematicState::default());
+
+        let root = world
+            .spawn((
+                Infantry::new(Team::Red, INFANTRY_THREE_CONFIG),
+                Controlled,
+                GlobalTransform::IDENTITY,
+                LinearVelocity(Vec3::ZERO),
+                AngularVelocity(Vec3::ZERO),
+            ))
+            .id();
+        let vehicle = world.spawn((ChildOf(root), Controlled)).id();
+        world.spawn((
+            ChildOf(vehicle),
+            Controlled,
+            InfantryChassis {
+                yaw_velocity: -4.92,
+                ..default()
+            },
+        ));
+
+        world.run_system_once(update_chassis_observation).unwrap();
+
+        let obs = world.resource::<ChassisObservationFrame>();
+        approx_eq(obs.wz_radps, -4.92);
+        approx_eq(obs.gyro_xyz_radps.z, -4.92);
+        approx_eq(obs.gyro_xyz_radps.x, 0.0);
+        approx_eq(obs.gyro_xyz_radps.y, 0.0);
     }
 }

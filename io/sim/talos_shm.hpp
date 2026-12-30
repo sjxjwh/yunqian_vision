@@ -102,6 +102,7 @@ struct Frame
   Eigen::Vector3d camera_in_gimbal{0, 0, 0};
   // 底盘观测（来自 ShmMetaRegion::chassis_observation）
   Eigen::Vector3d chassis_vel_world{0, 0, 0};  // 底盘在 ROS 世界系下的线速度 (m/s)
+  Eigen::Vector3d chassis_acc_world{0, 0, 0};  // 底盘在 ROS 世界系下的去重力线加速度 (m/s^2，已补 omega×v)
   Eigen::Vector3d chassis_rpy{0, 0, 0};        // 底盘欧拉角 [roll, pitch, yaw] (rad)
   double chassis_wz = 0.0;                     // 底盘偏航角速度 (rad/s)
   cv::Matx33d camera_matrix = cv::Matx33d::eye();

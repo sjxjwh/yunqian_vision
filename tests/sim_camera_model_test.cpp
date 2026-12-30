@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "io/sim/sim_camera_model.hpp"
+#include "io/sim/sim_delay_model.hpp"
 
 namespace
 {
@@ -263,6 +264,103 @@ bool test_runtime_benchmark()
   return ms < 50.0;
 }
 
+bool test_delay_model()
+{
+  // 1) configs/sim.yaml 默认关闭，保证零回归
+  {
+    auto model = io::SimDelayModel::from_yaml("configs/sim.yaml");
+    if (model.enabled() || model.has_cmd_delay() || model.has_fire_delay()) {
+      fmt::print("[delay_model] FAIL: default sim.yaml should be disabled\n");
+      return false;
+    }
+  }
+
+  // 2) 指令延迟队列：确定性 20 ms 延迟 + FIFO 顺序
+  {
+    io::SimDelayModelConfig cfg;
+    cfg.enabled = true;
+    cfg.cmd_delay_ms = 20.0;
+    io::SimDelayModel model(cfg);
+
+    io::DelayedGimbalCmd out{};
+    const uint64_t ms = 1000000ULL;
+    // t=0ms 压入 yaw=1.0 -> 尚未到达
+    if (model.step_cmd(0 * ms, {true, 1.0, 0.0, 0, 0, 0, 0, 3.0}, out)) return false;
+    // t=10ms 压入 yaw=2.0 -> 仍未到达
+    if (model.step_cmd(10 * ms, {true, 2.0, 0.0, 0, 0, 0, 0, 3.0}, out)) return false;
+    // t=20ms 压入 yaw=3.0 -> 到达 t=0 的 yaw=1.0
+    if (!model.step_cmd(20 * ms, {true, 3.0, 0.0, 0, 0, 0, 0, 3.0}, out)) return false;
+    if (std::abs(out.yaw - 1.0) > 1e-9) return false;
+    // t=30ms 压入 yaw=4.0 -> 到达 t=10 的 yaw=2.0
+    if (!model.step_cmd(30 * ms, {true, 4.0, 0.0, 0, 0, 0, 0, 3.0}, out)) return false;
+    if (std::abs(out.yaw - 2.0) > 1e-9) return false;
+  }
+
+  // 3) 发弹边沿延迟：上升沿 30ms，下降沿 10ms，稳态连发无假抖动
+  {
+    io::SimDelayModelConfig cfg;
+    cfg.enabled = true;
+    cfg.fire_delay_ms = 30.0;
+    cfg.fire_stop_delay_ms = 10.0;
+    io::SimDelayModel model(cfg);
+
+    const uint64_t ms = 1000000ULL;
+    if (model.step_fire(0 * ms, true)) return false;    // 0->1 入队，deliver=30ms
+    if (model.step_fire(20 * ms, true)) return false;   // 尚未到达
+    if (!model.step_fire(30 * ms, true)) return false;  // 到达 1
+    if (!model.step_fire(40 * ms, true)) return false;  // 稳态保持 1
+    if (!model.step_fire(50 * ms, false)) return false; // 1->0 入队，deliver=60ms
+    if (model.step_fire(60 * ms, false)) return false;  // 到达 0
+  }
+
+  // 4) 冷热双态发弹延迟：首次冷启动 80ms，短间隙(<120ms)热态 26ms，长停火(>=120ms)再冷启动 80ms
+  {
+    io::SimDelayModelConfig cfg;
+    cfg.enabled = true;
+    cfg.fire_delay_ms = 26.0;
+    cfg.fire_cold_delay_ms = 80.0;
+    cfg.fire_cold_idle_ms = 120.0;
+    cfg.fire_stop_delay_ms = 10.0;
+    io::SimDelayModel model(cfg);
+
+    const uint64_t ms = 1000000ULL;
+    // 首次开火 -> 冷启动 80ms
+    if (model.step_fire(0 * ms, true)) return false;
+    if (model.step_fire(70 * ms, true)) return false;
+    if (!model.step_fire(80 * ms, true)) return false;
+    // 短停火 50ms（100->150ms < 120ms 阈值）-> 热态 26ms
+    if (!model.step_fire(100 * ms, false)) return false;  // 下降沿 deliver=110ms
+    if (model.step_fire(110 * ms, false)) return false;
+    if (model.step_fire(150 * ms, true)) return false;    // 上升沿 deliver=176ms
+    if (model.step_fire(175 * ms, true)) return false;
+    if (!model.step_fire(176 * ms, true)) return false;
+    // 长停火 150ms（200->350ms >= 120ms 阈值）-> 再次冷启动 80ms
+    if (!model.step_fire(200 * ms, false)) return false;  // 下降沿 deliver=210ms
+    if (model.step_fire(210 * ms, false)) return false;
+    if (model.step_fire(350 * ms, true)) return false;    // 上升沿 deliver=430ms
+    if (model.step_fire(429 * ms, true)) return false;
+    if (!model.step_fire(430 * ms, true)) return false;
+  }
+
+  // 5) 混合分布理论均值与标准差公式校验
+  {
+    io::SimDelayModelConfig cfg;
+    cfg.enabled = true;
+    cfg.fire_delay_ms = 20.0;
+    cfg.fire_jitter_ms = 6.0;
+    cfg.fire_uniform_ms = 12.0;  // mean +6, var 144/12=12
+    cfg.fire_spike_prob = 0.2;
+    cfg.fire_spike_ms = 50.0;    // mean +10, var 0.2*0.8*2500=400
+    const double exp_mean = 20.0 + 6.0 + 10.0;
+    const double exp_std = std::sqrt(36.0 + 12.0 + 400.0);
+    if (std::abs(cfg.fire_mean_ms() - exp_mean) > 1e-9) return false;
+    if (std::abs(cfg.fire_std_ms() - exp_std) > 1e-9) return false;
+  }
+
+  fmt::print("[delay_model] PASSED\n");
+  return true;
+}
+
 }  // namespace
 
 int main()
@@ -272,6 +370,7 @@ int main()
   ok &= test_geometry_reprojection(Eigen::Vector3d(1.5, -2.0, 0.8), "geom_R_perturb");
   ok &= test_sensor_degradations();
   ok &= test_runtime_benchmark();
+  ok &= test_delay_model();
 
   if (!ok) {
     std::cerr << "sim_camera_model_test FAILED\n";

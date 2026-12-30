@@ -17,10 +17,21 @@ else()
   set(YAML_CPP_TARGET yaml-cpp)
 endif()
 find_package(nlohmann_json REQUIRED)
-if(NOT OpenVINO_DIR)
-  set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake/")
+option(WITH_OPENVINO "Enable OpenVINO inference backend" ON)
+set(OpenVINO_FOUND FALSE)
+if(WITH_OPENVINO)
+  if(NOT OpenVINO_DIR)
+    set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake/")
+  endif()
+  find_package(OpenVINO QUIET)
+  if(OpenVINO_FOUND)
+    message(STATUS "OpenVINO found: ${OpenVINO_DIR}")
+  else()
+    message(STATUS "OpenVINO not found, building without OpenVINO")
+  endif()
+else()
+  message(STATUS "OpenVINO disabled (-DWITH_OPENVINO=OFF)")
 endif()
-find_package(OpenVINO REQUIRED)
 
 include_directories(${EIGEN3_INCLUDE_DIR})
 include_directories(${OpenCV_INCLUDE_DIRS})
@@ -62,12 +73,13 @@ add_executable(uav_debug src/uav_debug.cpp)
 
 target_link_libraries(standard ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
 target_link_libraries(sim_standard ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools sim_io)
-# OpenVINO 运行时依赖 TBB。系统没装时用 OpenVINO 自带的那份。
-if(NOT TBB_FOUND)
+# 优先使用系统 libtbb；找不到且启用 OpenVINO 时回退到 OpenVINO 自带的那份。
+find_library(TBB_LIBRARY tbb)
+if(NOT TBB_LIBRARY AND OpenVINO_FOUND)
   find_library(TBB_LIBRARY tbb PATHS "${OpenVINO_DIR}/../3rdparty/tbb/lib" NO_DEFAULT_PATH)
-  if(TBB_LIBRARY)
-    target_link_libraries(sim_standard ${TBB_LIBRARY})
-  endif()
+endif()
+if(TBB_LIBRARY)
+  target_link_libraries(sim_standard ${TBB_LIBRARY})
 endif()
 target_link_libraries(mt_standard ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_aim_mt auto_buff tools io)
 target_link_libraries(standard_mpc ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
@@ -164,6 +176,10 @@ target_link_libraries(aim_corrector_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARG
 add_executable(uvl_tracker_test tests/uvl_tracker_test.cpp)
 target_link_libraries(uvl_tracker_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)
 
+# 离线 EKF 一致性（先验 NIS / NEES / 白化创新自相关）与 UVL+DiffMeasure 对照审计工具。
+add_executable(ekf_consistency_audit tests/ekf_consistency_audit.cpp)
+target_link_libraries(ekf_consistency_audit ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)
+
 # 跑打弹道、底盘速度/roll 融合与 3D 开火窗口闭环单元测试（不依赖相机 SDK）。
 add_executable(shoot_on_move_test tests/shoot_on_move_test.cpp)
 target_link_libraries(shoot_on_move_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim sim_io tools)
@@ -183,6 +199,8 @@ add_executable(spin_bandit_test tests/spin_bandit_test.cpp tools/spin_bandit.cpp
 add_executable(sync_recorder_test tests/sync_recorder_test.cpp)
 target_link_libraries(sync_recorder_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} tools)
 
+add_executable(base_motion_estimator_test tests/base_motion_estimator_test.cpp tools/base_motion_estimator.cpp)
+
 # 离线同步回放自瞄入口（不依赖相机 SDK 与串口，支持 --latency-ms 离线 A/B 调参与 WebViewer）。
 add_executable(replay_standard src/replay_standard.cpp)
 target_link_libraries(replay_standard ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET} auto_aim tools)
@@ -193,6 +211,7 @@ target_link_libraries(camera_web_test ${OpenCV_LIBS} fmt::fmt ${YAML_CPP_TARGET}
 if(TBB_LIBRARY)
   target_link_libraries(aim_corrector_test ${TBB_LIBRARY})
   target_link_libraries(uvl_tracker_test ${TBB_LIBRARY})
+  target_link_libraries(ekf_consistency_audit ${TBB_LIBRARY})
   target_link_libraries(shoot_on_move_test ${TBB_LIBRARY})
   target_link_libraries(fire_prob_test ${TBB_LIBRARY})
   target_link_libraries(spin_curve_opt ${TBB_LIBRARY})

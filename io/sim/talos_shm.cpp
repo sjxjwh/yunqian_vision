@@ -423,9 +423,18 @@ bool ShmClient::recv(Frame & frame)
      Eigen::AngleAxisd(c_pitch, Eigen::Vector3d::UnitY()) *
      Eigen::AngleAxisd(c_roll, Eigen::Vector3d::UnitX()))
       .toRotationMatrix();
-  frame.chassis_vel_world =
-    R_chassis2world *
-    Eigen::Vector3d(static_cast<double>(obs.v_body[0]), static_cast<double>(obs.v_body[1]), 0.0);
+  const Eigen::Vector3d v_body(
+    static_cast<double>(obs.v_body[0]), static_cast<double>(obs.v_body[1]), 0.0);
+  const Eigen::Vector3d a_body_raw(
+    static_cast<double>(obs.accel_xyz_mps2[0]), static_cast<double>(obs.accel_xyz_mps2[1]),
+    static_cast<double>(obs.accel_xyz_mps2[2]));
+  const Eigen::Vector3d omega_body(
+    static_cast<double>(obs.gyro_xyz_radps[0]), static_cast<double>(obs.gyro_xyz_radps[1]),
+    static_cast<double>(obs.gyro_xyz_radps[2]));
+  frame.chassis_vel_world = R_chassis2world * v_body;
+  // 运输定理：daedalus 的 accel_xyz_mps2 / a_body 为车体旋转系内差分 d(v_body)/dt，
+  // 转换到非旋转 ROS 世界系须补齐科氏/向心项 omega_body × v_body。
+  frame.chassis_acc_world = R_chassis2world * (a_body_raw + omega_body.cross(v_body));
 
   auto & info = meta.camera_info;
   frame.camera_matrix = cv::Matx33d(info.fx, 0, info.cx, 0, info.fy, info.cy, 0, 0, 1);

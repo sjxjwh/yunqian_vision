@@ -1,9 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-if(NOT OpenVINO_DIR)
-  set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake")
-endif()
 
-find_package(OpenVINO REQUIRED)
 find_package(Ceres REQUIRED)
 
 add_library(auto_buff OBJECT 
@@ -15,4 +11,8 @@ add_library(auto_buff OBJECT
     yolo11_buff.cpp
 )
 
-target_link_libraries(auto_buff auto_aim serial openvino::runtime ${CERES_LIBRARIES})
+target_link_libraries(auto_buff auto_aim serial ${CERES_LIBRARIES})
+if(OpenVINO_FOUND)
+  target_compile_definitions(auto_buff PUBLIC SP_WITH_OPENVINO)
+  target_link_libraries(auto_buff openvino::runtime)
+endif()

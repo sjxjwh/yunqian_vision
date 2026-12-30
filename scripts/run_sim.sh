@@ -16,6 +16,7 @@ CONFIG="configs/sim.yaml"
 START_SIM=1
 START_VISION=1
 USE_WAYLAND=0
+USE_HEADLESS=0
 SIM_LOG="${ROOT_DIR}/.sim/daedalus.log"
 VISION_ARGS=()
 
@@ -27,6 +28,7 @@ usage() {
   -c, --config FILE   配置文件（默认: configs/sim.yaml）
   --vision-only       仅启动 sim_standard（不启动 daedalus）
   --sim-only          仅启动 daedalus 仿真器（前台运行）
+  --headless          无头模式启动 daedalus（跳过桌面窗口合成，提升仿真帧率）
   --wayland           强制 WINIT_UNIX_BACKEND=wayland
   -h, --help          显示帮助
 
@@ -44,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     -c|--config) CONFIG="$2"; shift 2 ;;
     --vision-only) START_SIM=0; shift ;;
     --sim-only) START_VISION=0; shift ;;
+    --headless) USE_HEADLESS=1; shift ;;
     --wayland) USE_WAYLAND=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) VISION_ARGS+=("$1"); shift ;;
@@ -85,6 +88,9 @@ launch_daedalus_env() {
   setup_sim_rust_env
   if [[ "${USE_WAYLAND}" -eq 1 ]]; then
     export WINIT_UNIX_BACKEND=wayland
+  fi
+  if [[ "${USE_HEADLESS}" -eq 1 ]]; then
+    export DAEDALUS_HEADLESS=1
   fi
 }
 

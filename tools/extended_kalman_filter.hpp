@@ -42,10 +42,12 @@ public:
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
   Eigen::VectorXd last_dx;
+  Eigen::VectorXd last_innovation;
   Eigen::MatrixXd last_K;
   Eigen::MatrixXd last_S;
   double last_nis = 0.0;
   double last_nis_threshold = 0.711;
+  bool last_S_regularized = false;
 
 private:
   Eigen::MatrixXd I;

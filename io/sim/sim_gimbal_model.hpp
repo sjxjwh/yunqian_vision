@@ -24,6 +24,8 @@ struct SimGimbalAxisParams
   double peak_torque_nm = 12.5;       // 电机峰值扭矩 (N*m)
   double rated_speed_rpm = 120.0;     // 电机额定转速 (rpm)
   double no_load_speed_rpm = 200.0;   // 电机空载转速 (rpm，决定反电动势线性限幅)
+  double omega_corner_radps = 0.0;    // <=0 或 >=omega_max 时退化为恒定 ±torque_limit_nm
+  double omega_max_radps = 0.0;
 
   // 参考速度/加速度限幅（对齐 yaw_reference_config / pitch_reference_config）
   double max_vel_ref_radps = 16.5;
@@ -41,6 +43,11 @@ struct SimGimbalAxisParams
   double leso_bandwidth_radps = 18.0;
   double leso_max_comp_nm = 2.0;
   bool enable_50hz_notch = true;      // 对齐 Yaw 50 Hz 扭振陷波器（500 Hz 双线性变换）
+
+  // Real2Sim 失配与扰动注入（默认值零回归）
+  double friction_ff_scale = 1.0;     // 控制器摩擦前馈相对真实摩擦的缩放比例
+  double inertia_real_scale = 1.0;    // 真实转动惯量相对 inertia_kgm2 的缩放（制造与 J_ctrl 的失配）
+  double bias_torque_nm = 0.0;        // 常值扰动力矩（模拟线缆拖曳/偏心重力矩）
 };
 
 struct SimGimbalModelConfig
@@ -76,7 +83,7 @@ public:
   // 入参 cmd_yaw/cmd_pitch 为视觉系弧度（pitch 抬头为负），cmd_*_vel/acc 同符号约定。
   Eigen::Vector2d step(
     double cmd_yaw, double cmd_yaw_vel, double cmd_yaw_acc, double cmd_pitch,
-    double cmd_pitch_vel, double cmd_pitch_acc, uint64_t timestamp_ns);
+    double cmd_pitch_vel, double cmd_pitch_acc, uint64_t timestamp_ns, double chassis_wz = 0.0);
 
 private:
   struct AxisState
@@ -96,7 +103,7 @@ private:
 
   void step_axis(
     AxisState & st, const SimGimbalAxisParams & p, double ref_pos, double ref_vel, double ref_acc,
-    double dt_ctrl, bool wrap_pos, double pos_min, double pos_max);
+    double dt_ctrl, bool wrap_pos, double pos_min, double pos_max, double base_omega = 0.0);
 
   SimGimbalModelConfig cfg_{};
   AxisState yaw_st_{};

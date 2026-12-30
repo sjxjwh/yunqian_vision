@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,11 +28,15 @@ struct __attribute__((packed)) GimbalToVision
   float pitch;
   float pitch_vel;
   float bullet_speed;
-  uint16_t bullet_count;  // 子弹累计发送次数
+  uint16_t bullet_count;     // 子弹累计发送次数
+  float chassis_yaw;         // rad, 底盘 IMU 偏航角 (左正右负; 离线填 NaN)
+  float chassis_wz;          // rad/s, 底盘 IMU 偏航角速度 (左正右负; 离线填 NaN)
+  float chassis_pitch;       // rad, 底盘 IMU 俯仰角 (离线填 NaN)
+  float chassis_pitch_rate;  // rad/s, 底盘 IMU 俯仰角速度 (离线填 NaN)
   uint16_t crc16;
 };
 
-static_assert(sizeof(GimbalToVision) <= 64);
+static_assert(sizeof(GimbalToVision) == 59);
 
 struct __attribute__((packed)) VisionToGimbal
 {
@@ -43,9 +48,11 @@ struct __attribute__((packed)) VisionToGimbal
   float pitch;
   float pitch_vel;
   float pitch_acc;
+  uint16_t time_to_fire_ms = 0xFFFF;  // ms, 0=立即开火, 1..500=距下次开火窗口倒计时, 0xFFFF=无效
   uint16_t crc16;
 };
 
+static_assert(sizeof(VisionToGimbal) == 31);
 static_assert(sizeof(VisionToGimbal) <= 64);
 
 enum class GimbalMode
@@ -68,6 +75,11 @@ struct GimbalState
   float vz = 0.0f;
   float bullet_speed;
   uint16_t bullet_count;
+  // 底盘 IMU 姿态与角速度（经云台板 CAN 0x021 转发，离线时为 NaN）
+  float chassis_yaw = std::numeric_limits<float>::quiet_NaN();
+  float chassis_wz = std::numeric_limits<float>::quiet_NaN();
+  float chassis_pitch = std::numeric_limits<float>::quiet_NaN();
+  float chassis_pitch_rate = std::numeric_limits<float>::quiet_NaN();
   // 预留：电控上传火控战术档位（0=Normal 默认远距省弹，1=ForceBurst 不分远近高 DPS，2=Eco；待串口帧扩展后填充）
   uint8_t fire_mode = 0;
 };
@@ -86,7 +98,7 @@ public:
 
   void send(
     bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-    float pitch_acc);
+    float pitch_acc, uint16_t time_to_fire_ms = 0xFFFF);
 
   void send(io::VisionToGimbal VisionToGimbal);
 

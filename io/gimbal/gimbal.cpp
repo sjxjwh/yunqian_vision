@@ -124,6 +124,7 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
   tx_data_.pitch = std::clamp(VisionToGimbal.pitch * p_sign, pitch_min_rad_, pitch_max_rad_);
   tx_data_.pitch_vel = zero_vel_ff_ ? 0.0f : VisionToGimbal.pitch_vel * p_sign;
   tx_data_.pitch_acc = zero_vel_ff_ ? 0.0f : VisionToGimbal.pitch_acc * p_sign;
+  tx_data_.time_to_fire_ms = VisionToGimbal.time_to_fire_ms;
   tx_data_.crc16 = tools::get_crc16(
     reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
 
@@ -136,7 +137,7 @@ void Gimbal::send(io::VisionToGimbal VisionToGimbal)
 
 void Gimbal::send(
   bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
-  float pitch_acc)
+  float pitch_acc, uint16_t time_to_fire_ms)
 {
   const float p_sign = static_cast<float>(pitch_sign_);
   tx_data_.mode = control ? (fire ? 2 : 1) : 0;
@@ -146,6 +147,7 @@ void Gimbal::send(
   tx_data_.pitch = std::clamp(pitch * p_sign, pitch_min_rad_, pitch_max_rad_);
   tx_data_.pitch_vel = zero_vel_ff_ ? 0.0f : pitch_vel * p_sign;
   tx_data_.pitch_acc = zero_vel_ff_ ? 0.0f : pitch_acc * p_sign;
+  tx_data_.time_to_fire_ms = fire ? 0 : time_to_fire_ms;
   tx_data_.crc16 = tools::get_crc16(
     reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
 
@@ -233,6 +235,10 @@ void Gimbal::read_thread()
       state_.roll = use_euler_q_ ? 0.0f : static_cast<float>(tools::eulers(q, 2, 1, 0)[2]);
       state_.bullet_speed = rx_data_.bullet_speed;
       state_.bullet_count = rx_data_.bullet_count;
+      state_.chassis_yaw = rx_data_.chassis_yaw;
+      state_.chassis_wz = rx_data_.chassis_wz;
+      state_.chassis_pitch = rx_data_.chassis_pitch;
+      state_.chassis_pitch_rate = rx_data_.chassis_pitch_rate;
       state_snapshot = state_;
 
       switch (rx_data_.mode) {

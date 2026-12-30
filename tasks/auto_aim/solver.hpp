@@ -66,6 +66,11 @@ private:
   Eigen::Matrix3d R_camera2gimbal_;
   Eigen::Vector3d t_camera2gimbal_;
   Eigen::Matrix3d R_gimbal2world_;
+  double lightbar_length_ = 56e-3;
+  double big_armor_width_ = 230e-3;
+  double small_armor_width_ = 135e-3;
+  std::vector<cv::Point3f> big_armor_points_;
+  std::vector<cv::Point3f> small_armor_points_;
 
   void optimize_yaw(Armor & armor) const;
 
