@@ -879,6 +879,265 @@ int run_dp_warm_bench(const std::string & cfg)
   return 0;
 }
 
+int run_scenarios_bench(const std::string & cfg)
+{
+  // 全工况综合测试（当前最优代码：MODE=4 C^1 lambda(tau) + sim_now_us + 真实 SimGimbalModel + SimDelayModel）
+  struct ScSpec
+  {
+    const char * name;
+    double dist_m;
+    double target_w;
+    double self_vy;      // m/s 横移往复峰值（周期 4s）
+    double roll_deg;     // deg 车身滚转
+    double gun_sig_deg;  // deg 枪口散布 1σ
+    double warm_ms;
+    double cold_ms;
+    double jitter_ms;
+    double uniform_ms;
+  };
+  const std::vector<ScSpec> specs = {
+    {"1.静止低速旋转(3m,w=4)        ", 3.0, 4.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+    {"2.静止中速旋转(3m,w=6)        ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+    {"3.静止高速旋转(3m,w=8)        ", 3.0, 8.0, 0.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+    {"4.横移跑打+旋转(3.2m,2m/s,w=6)", 3.2, 6.0, 2.0, 0.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+    {"5.跑打+滚转+高速(3.2m,15°,w=7)", 3.2, 7.0, 2.0, 15.0, 0.20, 26.0, -1.0, 5.0, 0.0},
+    {"6.远距大散+旋转(5m,0.45°,w=6) ", 5.0, 6.0, 0.0, 0.0, 0.45, 26.0, -1.0, 5.0, 0.0},
+    {"7.四号高延迟(3m,80±15ms,w=6)  ", 3.0, 6.0, 0.0, 0.0, 0.20, 80.0, -1.0, 15.0, 0.0},
+    {"8.冷热双态(3m,26/79±10ms,w=6) ", 3.0, 6.0, 0.0, 0.0, 0.20, 26.0, 79.0, 10.0, 0.0},
+  };
+
+  auto eval_sc = [&](const ScSpec & sc, int mode, uint32_t seed, int & floor_violations) -> EvalStats {
+    auto_aim::Planner planner(cfg);
+    planner.set_fire_prob_schedule(0.55, 0.58, 4.2, 5.8);
+    planner.set_gun_sigma_deg(sc.gun_sig_deg, sc.gun_sig_deg);
+    const double mean_s = (sc.warm_ms + 0.5 * sc.uniform_ms) * 1e-3;
+    planner.set_fire_latency(mean_s);
+    planner.set_fire_delay_jitter(sc.jitter_ms * 1e-3);
+    planner.set_fire_delay_uniform(sc.uniform_ms * 1e-3);
+    if (sc.cold_ms >= 0.0) {
+      planner.set_fire_cold_latency(sc.cold_ms * 1e-3, 0.120, 0.020);
+    }
+    double expected_floor = 0.0;
+    if (mode == 1) {
+      planner.set_fire_objective(auto_aim::FireObjective::Dps);
+      expected_floor = 0.55;
+    } else if (mode == 2) {
+      planner.set_fire_objective(auto_aim::FireObjective::Accuracy);
+      expected_floor = 0.65;
+    }
+
+    auto gimbal_model = io::SimGimbalModel::from_yaml(cfg);
+    gimbal_model.reset(0.0, 0.0, 0ULL);
+
+    io::SimDelayModelConfig dcfg{};
+    dcfg.enabled = true;
+    dcfg.fire_delay_ms = sc.warm_ms;
+    dcfg.fire_cold_delay_ms = sc.cold_ms;
+    dcfg.fire_cold_idle_ms = 120.0;
+    dcfg.fire_jitter_ms = sc.jitter_ms;
+    dcfg.fire_uniform_ms = sc.uniform_ms;
+    dcfg.seed = seed;
+    io::SimDelayModel delay_model(dcfg);
+
+    std::mt19937 rng(seed + 100);
+    std::normal_distribution<double> n01(0.0, 1.0);
+    std::uniform_real_distribution<double> u_phase(-M_PI, M_PI);
+    const double dir = (seed % 2 == 0) ? 1.0 : -1.0;
+    const double D2R = M_PI / 180.0;
+    const double bullet_speed = 23.0;
+    const Eigen::Vector3d muzzle_in_gimbal(0.06, 0.0, 0.097);
+    tools::SimMetrics gt_metrics(10.0, planner.air_k());
+    auto_aim::Target gt_target(sc.dist_m, dir * sc.target_w, 0.23, 0.03);
+    gt_target.name = auto_aim::ArmorName::three;
+    gt_target.armor_type = auto_aim::ArmorType::small;
+    // 随机化初始相位，消除固定采样相位特化
+    const_cast<tools::ExtendedKalmanFilter &>(gt_target.ekf()).x[6] = u_phase(rng);
+
+    // 真实相关 AR(1) 视觉估计误差（与声明给规划器的 ekf.P 严格匹配，拒绝 Oracle 真值直灌）
+    constexpr double kPosSig = 0.015;
+    constexpr double kZSig = 0.008;
+    constexpr double kPhiSig = 0.035;
+    constexpr double kWSig = 0.25;
+    const double dt = 0.01;
+    const double ar_a = std::exp(-dt / 0.15);
+    const double ar_b = std::sqrt(1.0 - ar_a * ar_a);
+    double err_x = kPosSig * n01(rng);
+    double err_y = kPosSig * n01(rng);
+    double err_z = kZSig * n01(rng);
+    double err_phi = kPhiSig * n01(rng);
+    double err_w = kWSig * n01(rng);
+
+    const int steps = 1200;  // 12 s/轮
+    EvalStats st;
+    for (int k = 0; k < steps; ++k) {
+      const double t_sec = k * dt;
+      const uint64_t ts_ns = static_cast<uint64_t>(t_sec * 1e9);
+      const double strafe_cos = std::cos(2.0 * M_PI * t_sec / 4.0);
+      const double strafe_sin = std::sin(2.0 * M_PI * t_sec / 4.0);
+      const Eigen::Vector3d cur_v_self(0.0, sc.self_vy * strafe_cos, 0.0);
+      const Eigen::Vector3d cur_a_self(0.0, -sc.self_vy * (2.0 * M_PI / 4.0) * strafe_sin, 0.0);
+      if (k > 0) {
+        gt_target.predict(dt, cur_v_self);
+        err_x = ar_a * err_x + ar_b * kPosSig * n01(rng);
+        err_y = ar_a * err_y + ar_b * kPosSig * n01(rng);
+        err_z = ar_a * err_z + ar_b * kZSig * n01(rng);
+        err_phi = ar_a * err_phi + ar_b * kPhiSig * n01(rng);
+        err_w = ar_a * err_w + ar_b * kWSig * n01(rng);
+      }
+
+      auto_aim::Target est_target = gt_target;
+      auto & ekf = const_cast<tools::ExtendedKalmanFilter &>(est_target.ekf());
+      ekf.x[0] += err_x;
+      ekf.x[2] += err_y;
+      ekf.x[4] += err_z;
+      ekf.x[6] = tools::limit_rad(ekf.x[6] + err_phi);
+      ekf.x[7] += err_w;
+      ekf.P.setZero();
+      ekf.P(0, 0) = kPosSig * kPosSig;
+      ekf.P(2, 2) = kPosSig * kPosSig;
+      ekf.P(4, 4) = kZSig * kZSig;
+      ekf.P(6, 6) = kPhiSig * kPhiSig;
+      ekf.P(7, 7) = kWSig * kWSig;
+      ekf.P(8, 8) = 0.008 * 0.008;
+
+      const Eigen::Vector2d cur_yp = gimbal_model.state_yp();
+      auto_aim::SelfMotion sm;
+      sm.vel = cur_v_self;
+      sm.acc = cur_a_self;
+      sm.roll = sc.roll_deg * D2R;
+      sm.muzzle_in_gimbal = muzzle_in_gimbal;
+      auto plan = planner.plan(
+        est_target, bullet_speed, cur_yp, sm, static_cast<std::int64_t>(ts_ns / 1000ULL));
+      gimbal_model.step(
+        plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel, plan.pitch_acc, ts_ns);
+      const bool active = (t_sec >= 0.4) && plan.control;
+      const bool raw_fire = active && plan.fire;
+      if (raw_fire && mode > 0 && plan.diag.p_hit < expected_floor - 1e-9) {
+        floor_violations++;
+      }
+      const bool delayed_fire = delay_model.step_fire(ts_ns, raw_fire);
+      if (active) {
+        st.ctrl_frames++;
+        if (raw_fire) st.fire_frames++;
+      }
+      // 注入枪口 1σ 角散布（只作用于真值弹道评估）
+      const double shot_yaw = cur_yp[0] + sc.gun_sig_deg * D2R * n01(rng);
+      const double shot_pitch = cur_yp[1] + sc.gun_sig_deg * D2R * n01(rng);
+      std::vector<tools::SimArmorPlate> gt_plates;
+      for (const auto & a : gt_target.armor_xyzayp_list()) {
+        tools::SimArmorPlate p;
+        p.center = a.head<3>();
+        p.yaw = a[3];
+        p.ring_roll = a[4];
+        p.ring_pitch = a[5];
+        p.mount_pitch = 15.0 * D2R;
+        p.width = 0.135;
+        p.height = 0.125;
+        gt_plates.push_back(p);
+      }
+      const Eigen::Matrix3d R_g2w =
+        (Eigen::AngleAxisd(cur_yp[0], Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(cur_yp[1], Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(sm.roll, Eigen::Vector3d::UnitX()))
+          .toRotationMatrix();
+      auto snap = gt_metrics.update(
+        t_sec, Eigen::Vector3d(shot_yaw, shot_pitch, sm.roll), active, plan.ref_yaw, plan.ref_pitch,
+        delayed_fire, bullet_speed, gt_plates, R_g2w * muzzle_in_gimbal, cur_v_self);
+      st.shots = snap.shots;
+      st.hits = snap.hits;
+      st.resolved = snap.resolved;
+    }
+    return st;
+  };
+
+  // Astra P0/P1: 硬概率下界 p_floor 单元测试 + 暴力枚举对拍
+  {
+    auto_aim::fire_dp::ScheduleConfig cfg_hard{};
+    cfg_hard.shadow_price = 0.0;
+    cfg_hard.p_floor = 0.60;
+    cfg_hard.cooldown_steps = 2;
+    cfg_hard.switch_off_cost = 0.50;
+    cfg_hard.currently_active = true;
+    const std::array<double, 4> p_low = {0.59, 0.90, 0.90, 0.90};
+    const auto r_low = auto_aim::fire_dp::solve_rolling_dp(p_low.data(), p_low.size(), cfg_hard);
+    const std::array<double, 4> p_nan = {std::numeric_limits<double>::quiet_NaN(), 0.90, 0.90, 0.90};
+    const auto r_nan = auto_aim::fire_dp::solve_rolling_dp(p_nan.data(), p_nan.size(), cfg_hard);
+    if (r_low.fire_now || r_nan.fire_now) {
+      std::printf("[FAIL] p_floor hard gate violated (low=%d nan=%d)\n", r_low.fire_now, r_nan.fire_now);
+      return 1;
+    }
+
+    const std::array<double, 12> p_syn = {0.2, 0.7, 0.9, 0.4, 0.1, 0.85, 0.6, 0.95, 0.3, 0.0, 0.8, 0.5};
+    const int K = 12;
+    const int D = 3;
+    const double lam = 0.55;
+    const double gamma = 0.96;
+    const double p_floor = 0.60;
+    auto_aim::fire_dp::ScheduleConfig dcfg{};
+    dcfg.shadow_price = lam;
+    dcfg.p_floor = p_floor;
+    dcfg.cooldown_steps = D;
+    dcfg.survival_per_step = gamma;
+    const auto dp_res = auto_aim::fire_dp::solve_rolling_dp(p_syn.data(), K, dcfg);
+    double best_enum = -1e18;
+    for (int mask = 0; mask < (1 << K); ++mask) {
+      bool ok = true;
+      int last = -100;
+      double val = 0.0;
+      for (int j = 0; j < K; ++j) {
+        if ((mask >> j) & 1) {
+          if (p_syn[j] < p_floor || j - last < D) { ok = false; break; }
+          val += std::pow(gamma, j) * (p_syn[j] - lam);
+          last = j;
+        }
+      }
+      if (ok && val > best_enum) best_enum = val;
+    }
+    const double diff = std::abs(dp_res.total_value - best_enum);
+    std::printf("[Astra DP+p_floor 校验] hard_gate=PASS | V_DP=%.12f V_enum=%.12f | |diff|=%.2e (%s)\n\n",
+      dp_res.total_value, best_enum, diff, (diff < 1e-12) ? "PASS" : "FAIL");
+    if (diff >= 1e-12) return 1;
+  }
+
+  constexpr int kSeeds = 6;
+  constexpr double kEvalDur = 11.6;  // 剔除 0.4s 预热后的有效统计时长 (s)
+  int total_violations = 0;
+  std::printf(
+    "================ 去特化 8 工况测试 (AR1误差+随机初相/方向, %d seeds x %.1fs, MODE=4) ================\n",
+    kSeeds, kEvalDur);
+  std::printf(
+    "%-28s | %-18s | %-18s | %-18s | %s\n",
+    "工况", "DP=0 (hit% / h/s)", "Dps (floor=0.55)", "Acc (floor=0.65)", "Dps违规");
+  std::printf("------------------------------------------------------------------------------------------------------------\n");
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const auto & sc = specs[i];
+    double h0 = 0, s0 = 0, h1 = 0, s1 = 0, h2 = 0, s2 = 0;
+    int v1 = 0, v2 = 0;
+    for (int s = 0; s < kSeeds; ++s) {
+      const uint32_t seed = 302700 + static_cast<uint32_t>(i * 100 + s);
+      const auto a0 = eval_sc(sc, 0, seed, v1);
+      const auto a1 = eval_sc(sc, 1, seed, v1);
+      const auto a2 = eval_sc(sc, 2, seed, v2);
+      h0 += a0.hits; s0 += a0.resolved;
+      h1 += a1.hits; s1 += a1.resolved;
+      h2 += a2.hits; s2 += a2.resolved;
+    }
+    total_violations += (v1 + v2);
+    const double r0 = s0 > 0 ? 100.0 * h0 / s0 : 0.0;
+    const double r1 = s1 > 0 ? 100.0 * h1 / s1 : 0.0;
+    const double r2 = s2 > 0 ? 100.0 * h2 / s2 : 0.0;
+    std::printf(
+      "%s | %5.1f%% / %4.2f/s   | %5.1f%% / %4.2f/s   | %5.1f%% / %4.2f/s   | %d\n",
+      sc.name,
+      r0, h0 / (kSeeds * kEvalDur),
+      r1, h1 / (kSeeds * kEvalDur),
+      r2, h2 / (kSeeds * kEvalDur),
+      v1 + v2);
+  }
+  std::printf("\n[硬约束检查] N_violation = %d (%s)\n", total_violations, total_violations == 0 ? "PASS" : "FAIL");
+  return (total_violations == 0) ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -898,6 +1157,9 @@ int main(int argc, char ** argv)
   }
   if (argc > 1 && std::strcmp(argv[1], "--bench-dp-warm") == 0) {
     return run_dp_warm_bench(cfg);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--bench-scenarios") == 0) {
+    return run_scenarios_bench(cfg);
   }
 
   const std::vector<Scenario> scenarios = {
