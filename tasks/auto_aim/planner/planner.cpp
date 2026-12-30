@@ -1611,20 +1611,24 @@ Plan Planner::plan_impl(
           double corr = (a - g) * e0;
           double lambda = 1.0;
           if (kHermiteLatencyMode == 4) {
-            // 默认收缩系数 lambda = 0.77（Astra 残差投影 tau=26ms 最优值 +0.773）；无可靠测速时严格回退 MODE=2
-            static const double kLambda = [] {
+            // 默认分时域收缩（Astra P1）：短延迟(<=30ms)取 0.77 压低 RMSE/P95；长延迟(>=60ms)平滑收紧至 0.50 避免抬升 P95 尾部
+            // 若显式设置环境变量 PLANNER_APLUS_LAMBDA 则覆盖为固定标量便于扫参
+            static const double kLambdaEnv = [] {
               const char * e = std::getenv("PLANNER_APLUS_LAMBDA");
-              if (!e || !*e) return 0.77;
+              if (!e || !*e) return -1.0;
               const double v = std::atof(e);
-              return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.77;
+              return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : -1.0;
             }();
+            const double t_blend = std::clamp((tau - 0.030) / 0.030, 0.0, 1.0);
+            const double s_blend = t_blend * t_blend * (3.0 - 2.0 * t_blend);  // C^1 smoothstep
+            const double lam_auto = 0.77 * (1.0 - s_blend) + 0.50 * s_blend;
             if (!has_prev_gimbal_ || !std::isfinite(w_meas) || !std::isfinite(w_h0)) {
               return wrap_angle ? tools::limit_rad(baseline) : baseline;
             }
             const double ev0 = w_meas - w_h0;
             if (!std::isfinite(ev0)) return wrap_angle ? tools::limit_rad(baseline) : baseline;
             corr = (a - g) * e0 + b * ev0;
-            lambda = kLambda;
+            lambda = (kLambdaEnv >= 0.0) ? kLambdaEnv : lam_auto;
           }
           const double cand = baseline + lambda * corr;
           if (std::isfinite(cand)) return wrap_angle ? tools::limit_rad(cand) : cand;
