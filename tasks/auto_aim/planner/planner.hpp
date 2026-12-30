@@ -59,6 +59,15 @@ struct FireDiagnostics
 
 // 2027 规则动态火控阈值偏置枚举（见 AGENTS.md §8.5）：
 // τ = clamp(τ_base(d) + Δτ_level + Δτ_mode + Δτ_armor, 0.45, 0.90)
+// 决策层双档开火目标枚举（硬概率下界 p_floor + 可解释盈亏平衡 lambda，不再依赖特化迟滞常数 c_off）：
+//   Dps      : 吞吐优先 — 硬底线 p_floor=effective_fire_thresh (不放行低命中废弹)，lambda=0.0 (在合格窗内最大化期望命中数)
+//   Accuracy : 命中优先 — 更严格硬底线 p_floor=0.65，lambda=0.72 (宁可弃窗等待，优先省弹与高命中率)
+enum class FireObjective : int
+{
+  Dps = 0,
+  Accuracy = 1,
+};
+
 enum class FireTacticalMode : int
 {
   Normal = 0,  // 常规对枪（Δτ = 0）
@@ -219,6 +228,19 @@ public:
        static_cast<std::int64_t>(std::llround(fire_cold_abort_lock_s_ * 1e6))});
   }
 
+  void set_fire_objective(FireObjective obj)
+  {
+    fire_objective_.store(static_cast<int>(obj), std::memory_order_relaxed);
+    if (obj == FireObjective::Accuracy) {
+      set_fire_dp_config(20, 0.72, -1.0, 1.0, 0.0, 0.0, 0.65);
+    } else {
+      set_fire_dp_config(20, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0);
+    }
+  }
+  FireObjective fire_objective() const
+  {
+    return static_cast<FireObjective>(fire_objective_.load(std::memory_order_relaxed));
+  }
   void set_fire_tactical_mode(FireTacticalMode mode)
   {
     fire_tactical_mode_.store(static_cast<int>(mode), std::memory_order_relaxed);
@@ -275,7 +297,8 @@ public:
   }
   void set_fire_dp_config(
     int horizon_steps, double lambda = -1.0, double cooldown_s = -1.0,
-    double survival_per_step = 1.0, double switch_on_cost = 0.0, double switch_off_cost = 0.0)
+    double survival_per_step = 1.0, double switch_on_cost = 0.0, double switch_off_cost = 0.0,
+    double p_floor = -1.0)
   {
     fire_dp_horizon_steps_.store(
       std::clamp(horizon_steps, 0, static_cast<int>(fire_dp::kMaxHorizon)),
@@ -288,6 +311,9 @@ public:
       std::clamp(survival_per_step, 0.5, 1.0), std::memory_order_relaxed);
     fire_dp_switch_on_cost_.store(std::max(0.0, switch_on_cost), std::memory_order_relaxed);
     fire_dp_switch_off_cost_.store(std::max(0.0, switch_off_cost), std::memory_order_relaxed);
+    fire_dp_p_floor_.store(
+      (std::isfinite(p_floor) && p_floor >= 0.0) ? std::clamp(p_floor, 0.0, 1.0) : -1.0,
+      std::memory_order_relaxed);
   }
   double fire_shadow_price(double dist_m, bool is_outpost = false) const;
   double effective_fire_thresh(double dist_m, bool is_outpost = false) const;
@@ -313,6 +339,8 @@ private:
   std::atomic<double> fire_dp_survival_{1.0};      // DP 单步机会留存率 gamma ∈ (0.5, 1.0]
   std::atomic<double> fire_dp_switch_on_cost_{0.0};  // DP 价值滞回 OFF->ON 切换成本
   std::atomic<double> fire_dp_switch_off_cost_{0.0}; // DP 价值滞回 ON->OFF 切换成本
+  std::atomic<double> fire_dp_p_floor_{-1.0};        // DP 逐事件硬成功率下界（<0 回退 effective_fire_thresh）
+  std::atomic<int> fire_objective_{static_cast<int>(FireObjective::Dps)};
   std::atomic<int> fire_tactical_mode_{static_cast<int>(FireTacticalMode::Normal)};
   std::atomic<int> level_phase_{static_cast<int>(LevelPhase::Unknown)};
   std::atomic<int> armor_zone_{static_cast<int>(ArmorZone::Default)};

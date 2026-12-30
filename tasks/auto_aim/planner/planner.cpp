@@ -1838,7 +1838,9 @@ Plan Planner::plan_impl(
       const double off_p = p_off * cr + y_off * sr;
       Target hit_k = hit_now;
       for (std::size_t k = 1; k < K; ++k) {
-        hit_k.predict_mean_only(DT);
+        // 均值与协方差同步推进，并在跑打时扣除自身位移（消除前瞻序列与主判据的模型不一致）
+        hit_k.predict(DT);
+        if (std::abs(DT) > 1e-9) hit_k.shift_position(-base_disp(DT));
         const int f_idx = std::min(now_idx + static_cast<int>(k), HORIZON - 1);
         const double ref_yaw = tools::limit_rad(traj(0, f_idx) + yaw0);
         const double ref_pitch = traj(2, f_idx);
@@ -1864,8 +1866,13 @@ Plan Planner::plan_impl(
       const double max_hz = std::max(1.0, max_fire_rate_hz_.load(std::memory_order_relaxed));
       const double cfg_cd = fire_dp_cooldown_s_.load(std::memory_order_relaxed);
       const double eff_cd = (cfg_cd > 0.0) ? cfg_cd : (1.0 / max_hz);
+      const double eff_thresh_now = effective_fire_thresh(plan.diag.dist, is_outpost);
+      const double explicit_floor = fire_dp_p_floor_.load(std::memory_order_relaxed);
+      const double eff_p_floor =
+        (explicit_floor >= 0.0) ? std::max(explicit_floor, 0.0) : eff_thresh_now;
       fire_dp::ScheduleConfig dp_cfg{};
       dp_cfg.shadow_price = fire_shadow_price(plan.diag.dist, is_outpost);
+      dp_cfg.p_floor = eff_p_floor;
       dp_cfg.cooldown_steps = std::max(1, static_cast<int>(std::ceil(eff_cd / DT - 1e-9)));
       dp_cfg.survival_per_step = fire_dp_survival_.load(std::memory_order_relaxed);
       dp_cfg.switch_on_cost = fire_dp_switch_on_cost_.load(std::memory_order_relaxed);
@@ -1875,7 +1882,8 @@ Plan Planner::plan_impl(
       const auto dp_res = fire_dp::solve_rolling_dp(p_seq.data(), K, dp_cfg);
       plan.diag.shadow_price = dp_cfg.shadow_price;
       plan.diag.dp_advantage = dp_res.advantage;
-      plan.fire = (plan.diag.valid && plan.diag.geo_ok) && dp_res.fire_now;
+      const bool p_ok = fire_dp::eligible_prob(plan.diag.p_hit, eff_p_floor);
+      plan.fire = (plan.diag.valid && plan.diag.geo_ok && p_ok) && dp_res.fire_now;
       last_prob_fire_ = plan.fire;
     }
   }

@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 namespace auto_aim
 {
@@ -21,7 +22,8 @@ constexpr std::size_t kMaxHorizon = 64;
 
 struct ScheduleConfig
 {
-  double shadow_price = 0.55;      // 资源影子价格 lambda ∈ [0, 1]
+  double shadow_price = 0.55;      // 资源影子价格 lambda ∈ [0, 1]（单次触发静态盈亏平衡概率）
+  double p_floor = 0.0;            // 逐事件硬成功率下界 ∈ [0, 1]；p_j < p_floor 在 DP 内外均禁止执行
   int cooldown_steps = 10;         // 最小触发间隔 D = ceil(T_c / dt) >= 1
   double survival_per_step = 1.0;  // 单步机会留存率 gamma ∈ (0, 1]（1 - 丢失风险 q）
   double terminal_value = 0.0;     // 终端延续价值 V_K（避免时域截断偏差）
@@ -45,6 +47,12 @@ inline double finite_clamp(double x, double lo, double hi, double fallback) noex
   return std::isfinite(x) ? std::clamp(x, lo, hi) : fallback;
 }
 
+inline bool eligible_prob(double p, double p_floor) noexcept
+{
+  return std::isfinite(p) && std::isfinite(p_floor) &&
+         p >= 0.0 && p <= 1.0 && p >= p_floor;
+}
+
 inline ScheduleResult solve_rolling_dp(
   const double * p_seq, std::size_t horizon, const ScheduleConfig & cfg) noexcept
 {
@@ -56,10 +64,13 @@ inline ScheduleResult solve_rolling_dp(
   const double gamma = finite_clamp(cfg.survival_per_step, 1e-6, 1.0, 1.0);
   const double gamma_D = std::pow(gamma, static_cast<double>(D));
   const double lambda = finite_clamp(cfg.shadow_price, 0.0, 1.0, 0.55);
+  const double p_floor =
+    (std::isfinite(cfg.p_floor) && cfg.p_floor >= 0.0 && cfg.p_floor <= 1.0) ? cfg.p_floor : 1.0;
   const double v_term = std::isfinite(cfg.terminal_value) ? cfg.terminal_value : 0.0;
   const double c_on = std::isfinite(cfg.switch_on_cost) ? std::max(0.0, cfg.switch_on_cost) : 0.0;
   const double c_off = std::isfinite(cfg.switch_off_cost) ? std::max(0.0, cfg.switch_off_cost) : 0.0;
 
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   std::array<double, kMaxHorizon + 1> V{};
   std::array<bool, kMaxHorizon> act{};
   V[K] = v_term;
@@ -71,19 +82,20 @@ inline ScheduleResult solve_rolling_dp(
     const std::size_t cd = static_cast<std::size_t>(D);
     const double v_after_cd =
       (cd < remaining) ? (gamma_D * V[j + cd]) : (std::pow(gamma, static_cast<double>(remaining)) * v_term);
-    const double p_j = finite_clamp(p_seq[j], 0.0, 1.0, 0.0);
-    const double v_act = (p_j - lambda) + v_after_cd;
+    // 硬概率门槛谓词在 DP 内部与 j=0 出口严格一致（U_plan == U_execute），NaN/Inf/越界 fail-closed
+    const bool feasible = eligible_prob(p_seq[j], p_floor);
+    const double v_act = feasible ? ((p_seq[j] - lambda) + v_after_cd) : kNegInf;
 
     if (j == 0) {
       res.q_act = v_act;
       res.q_wait = v_wait;
-      res.advantage = v_act - v_wait;
+      res.advantage = feasible ? (v_act - v_wait) : kNegInf;
       const double thresh = cfg.currently_active ? -c_off : c_on;
-      const bool take_act = (res.advantage >= thresh);
+      const bool take_act = feasible && (res.advantage >= thresh);
       act[0] = take_act;
       V[0] = take_act ? v_act : v_wait;
     } else {
-      const bool take_act = (v_act >= v_wait);
+      const bool take_act = feasible && (v_act >= v_wait);
       act[j] = take_act;
       V[j] = take_act ? v_act : v_wait;
     }

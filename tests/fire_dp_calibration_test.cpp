@@ -242,8 +242,7 @@ int main()
     cfg_bad.switch_off_cost = q_nan;
     const auto dp_bad = fdp::solve_rolling_dp(p_bad.data(), p_bad.size(), cfg_bad);
     const bool nan_dp_ok =
-      std::isfinite(dp_bad.q_act) && std::isfinite(dp_bad.q_wait) &&
-      std::isfinite(dp_bad.advantage) && std::isfinite(dp_bad.total_value);
+      !dp_bad.fire_now && std::isfinite(dp_bad.q_wait) && std::isfinite(dp_bad.total_value);
 
     fdp::CalibrationStats cal_edge;
     cal_edge.add(0.0, 1.0);
