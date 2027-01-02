@@ -4,7 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <opencv2/calib3d.hpp>
+#include <opencv2/core/ocl.hpp>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +21,222 @@ namespace
 {
 
 constexpr double DEG2RAD = M_PI / 180.0;
+constexpr int kNoisePad = 128;
+
+// 融合 OpenCL 内核：几何 remap / 运动模糊 / 可分离高斯 + 暗角 + LUT + 泊松-高斯噪声
+const char * kSimCameraOclSrc = R"OCL(
+__constant float kInterTabScale = 1.0f / 32.0f;
+
+__kernel void cam_remap_16sc2(
+    __global const uchar * src, int src_step, int src_w, int src_h,
+    __global const short * map1, int map1_step,
+    __global const ushort * map2, int map2_step,
+    __global uchar * dst, int dst_step, int dst_w, int dst_h)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= dst_w || y >= dst_h) return;
+
+    __global const short * m1 = (__global const short *)(map1 + y * (map1_step / 2)) + x * 2;
+    __global const ushort * m2 = (__global const ushort *)(map2 + y * (map2_step / 2)) + x;
+    int sx = (int)m1[0];
+    int sy = (int)m1[1];
+    int tab = (int)m2[0];
+    int tx = tab & 31;
+    int ty = tab >> 5;
+    float fx = (float)tx * kInterTabScale;
+    float fy = (float)ty * kInterTabScale;
+    float ifx = 1.0f - fx;
+    float ify = 1.0f - fy;
+
+    __global uchar * d = dst + y * dst_step + x * 3;
+    if (sx >= 0 && sx < src_w - 1 && sy >= 0 && sy < src_h - 1) {
+        __global const uchar * p00 = src + sy * src_step + sx * 3;
+        __global const uchar * p10 = p00 + 3;
+        __global const uchar * p01 = p00 + src_step;
+        __global const uchar * p11 = p01 + 3;
+        float w00 = ifx * ify;
+        float w10 = fx * ify;
+        float w01 = ifx * fy;
+        float w11 = fx * fy;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+            d[c] = (uchar)clamp((int)(v + 0.5f), 0, 255);
+        }
+    } else if (sx >= -1 && sx < src_w && sy >= -1 && sy < src_h) {
+        float w00 = ifx * ify;
+        float w10 = fx * ify;
+        float w01 = ifx * fy;
+        float w11 = fx * fy;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            float v = 0.0f;
+            if (sx >= 0 && sy >= 0 && sx < src_w && sy < src_h) v += src[sy * src_step + sx * 3 + c] * w00;
+            if (sx + 1 >= 0 && sy >= 0 && sx + 1 < src_w && sy < src_h) v += src[sy * src_step + (sx + 1) * 3 + c] * w10;
+            if (sx >= 0 && sy + 1 >= 0 && sx < src_w && sy + 1 < src_h) v += src[(sy + 1) * src_step + sx * 3 + c] * w01;
+            if (sx + 1 >= 0 && sy + 1 >= 0 && sx + 1 < src_w && sy + 1 < src_h) v += src[(sy + 1) * src_step + (sx + 1) * 3 + c] * w11;
+            d[c] = (uchar)clamp((int)(v + 0.5f), 0, 255);
+        }
+    } else {
+        d[0] = 0;
+        d[1] = 0;
+        d[2] = 0;
+    }
+}
+
+__kernel void cam_motion_blur(
+    __global const uchar * src, int src_step,
+    __global uchar * dst, int dst_step, int W, int H,
+    int taps,
+    int ox0, int oy0, int ox1, int oy1, int ox2, int oy2,
+    int ox3, int oy3, int ox4, int oy4, int ox5, int oy5,
+    int ox6, int oy6, int ox7, int oy7, int ox8, int oy8)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= W || y >= H) return;
+    int ox[9] = {ox0, ox1, ox2, ox3, ox4, ox5, ox6, ox7, ox8};
+    int oy[9] = {oy0, oy1, oy2, oy3, oy4, oy5, oy6, oy7, oy8};
+    int b = 0, g = 0, r = 0;
+    for (int k = 0; k < taps; ++k) {
+        int sx = clamp(x - ox[k], 0, W - 1);
+        int sy = clamp(y - oy[k], 0, H - 1);
+        __global const uchar * p = src + sy * src_step + sx * 3;
+        b += p[0];
+        g += p[1];
+        r += p[2];
+    }
+    int inv_q16 = (65536 + taps / 2) / taps;
+    __global uchar * d = dst + y * dst_step + x * 3;
+    d[0] = (uchar)((b * inv_q16 + 32768) >> 16);
+    d[1] = (uchar)((g * inv_q16 + 32768) >> 16);
+    d[2] = (uchar)((r * inv_q16 + 32768) >> 16);
+}
+
+inline int reflect101(int p, int len) {
+    if (len <= 1) return 0;
+    if (p < 0) return -p;
+    if (p >= len) return 2 * len - 2 - p;
+    return p;
+}
+
+__kernel void cam_gauss_h(
+    __global const uchar * src, int src_step,
+    __global ushort * dst, int dst_step_u16, int W, int H,
+    int half_k, __global const float * weights)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= W || y >= H) return;
+    float b = 0.0f, g = 0.0f, r = 0.0f;
+    __global const uchar * row = src + y * src_step;
+    for (int i = -half_k; i <= half_k; ++i) {
+        int sx = reflect101(x + i, W);
+        float w = weights[i + half_k];
+        __global const uchar * p = row + sx * 3;
+        b += p[0] * w;
+        g += p[1] * w;
+        r += p[2] * w;
+    }
+    __global ushort * d = dst + y * dst_step_u16 + x * 3;
+    d[0] = (ushort)clamp((int)(b * 256.0f + 0.5f), 0, 65535);
+    d[1] = (ushort)clamp((int)(g * 256.0f + 0.5f), 0, 65535);
+    d[2] = (ushort)clamp((int)(r * 256.0f + 0.5f), 0, 65535);
+}
+
+__kernel void cam_gauss_v_fused(
+    __global const ushort * src, int src_step_u16,
+    __global uchar * dst, int dst_step, int W, int H,
+    int half_k, __global const float * weights,
+    int has_vig, __global const uchar * vig, int vig_step,
+    int has_lut, __global const uchar * lut,
+    int has_noise, __global const char * noise_pool, int noise_step,
+    int noise_ox, int noise_oy, __global const int * noise_std_q8)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= W || y >= H) return;
+    float b = 0.0f, g = 0.0f, r = 0.0f;
+    for (int i = -half_k; i <= half_k; ++i) {
+        int sy = reflect101(y + i, H);
+        float w = weights[i + half_k];
+        __global const ushort * p = src + sy * src_step_u16 + x * 3;
+        b += p[0] * w;
+        g += p[1] * w;
+        r += p[2] * w;
+    }
+    int vals[3];
+    vals[0] = clamp((int)(b * (1.0f / 256.0f) + 0.5f), 0, 255);
+    vals[1] = clamp((int)(g * (1.0f / 256.0f) + 0.5f), 0, 255);
+    vals[2] = clamp((int)(r * (1.0f / 256.0f) + 0.5f), 0, 255);
+
+    int v_gain = has_vig ? (int)vig[y * vig_step + x] : 255;
+    __global const char * np = has_noise ? (noise_pool + (y + noise_oy) * noise_step + (x + noise_ox) * 3) : 0;
+    __global uchar * d = dst + y * dst_step + x * 3;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        int v = vals[c];
+        if (has_vig) v = ((v * v_gain + 128) * 257) >> 16;
+        if (has_lut) v = (int)lut[v];
+        if (has_noise) {
+            int delta = ((int)np[c] * noise_std_q8[v] + 4096) >> 13;
+            v = clamp(v + delta, 0, 255);
+        }
+        d[c] = (uchar)v;
+    }
+}
+
+__kernel void cam_fused_only(
+    __global uchar * img, int img_step, int W, int H,
+    int has_vig, __global const uchar * vig, int vig_step,
+    int has_lut, __global const uchar * lut,
+    int has_noise, __global const char * noise_pool, int noise_step,
+    int noise_ox, int noise_oy, __global const int * noise_std_q8)
+{
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    if (x >= W || y >= H) return;
+    int v_gain = has_vig ? (int)vig[y * vig_step + x] : 255;
+    __global const char * np = has_noise ? (noise_pool + (y + noise_oy) * noise_step + (x + noise_ox) * 3) : 0;
+    __global uchar * d = img + y * img_step + x * 3;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        int v = (int)d[c];
+        if (has_vig) v = ((v * v_gain + 128) * 257) >> 16;
+        if (has_lut) v = (int)lut[v];
+        if (has_noise) {
+            int delta = ((int)np[c] * noise_std_q8[v] + 4096) >> 13;
+            v = clamp(v + delta, 0, 255);
+        }
+        d[c] = (uchar)v;
+    }
+}
+)OCL";
+
+cv::ocl::Program & get_camera_ocl_program(bool & ok)
+{
+  static bool initialized = false;
+  static bool build_ok = false;
+  static cv::ocl::Program program;
+  if (!initialized) {
+    initialized = true;
+    try {
+      cv::ocl::ProgramSource src("sim_cam", "sim_camera_model", kSimCameraOclSrc, "");
+      cv::String errmsg;
+      program = cv::ocl::Context::getDefault().getProg(src, "", errmsg);
+      if (program.ptr() != nullptr) {
+        build_ok = true;
+      } else {
+        tools::logger()->warn("[SimCameraModel] OpenCL 编译失败，回退 CPU: {}", errmsg.c_str());
+      }
+    } catch (const std::exception & e) {
+      tools::logger()->warn("[SimCameraModel] OpenCL 初始化异常，回退 CPU: {}", e.what());
+    }
+  }
+  ok = build_ok;
+  return program;
+}
 
 cv::Mat read_mat_3x3(const YAML::Node & node, const char * name)
 {
@@ -405,6 +624,224 @@ void SimCameraModel::apply_fused_postprocess(cv::Mat & img)
   });
 }
 
+bool SimCameraModel::init_opencl()
+{
+  if (gpu_init_tried_) return use_gpu_;
+  gpu_init_tried_ = true;
+
+  if (const char * e = std::getenv("SIM_CAMERA_MODEL_GPU"); e && std::string(e) == "0") {
+    use_gpu_ = false;
+    return false;
+  }
+  if (!cv::ocl::haveOpenCL()) {
+    use_gpu_ = false;
+    return false;
+  }
+  cv::ocl::setUseOpenCL(true);
+  if (!cv::ocl::useOpenCL()) {
+    use_gpu_ = false;
+    return false;
+  }
+  bool build_ok = false;
+  (void)get_camera_ocl_program(build_ok);
+  use_gpu_ = build_ok;
+  if (use_gpu_) {
+    tools::logger()->info(
+      "[SimCameraModel] 已启用 OpenCL GPU 融合管线: {}",
+      cv::ocl::Device::getDefault().name().c_str());
+  }
+  return use_gpu_;
+}
+
+void SimCameraModel::upload_opencl_maps()
+{
+  if (!use_gpu_) return;
+  if (!map1_.empty() && !map2_.empty()) {
+    map1_.copyTo(u_map1_);
+    map2_.copyTo(u_map2_);
+  } else {
+    u_map1_.release();
+    u_map2_.release();
+  }
+  if (!vignette_u8_.empty()) {
+    vignette_u8_.copyTo(u_vig_);
+  } else {
+    u_vig_.release();
+  }
+
+  cv::Mat lut_mat(1, 256, CV_8UC1);
+  std::memcpy(lut_mat.data, photometric_lut_.data(), 256);
+  lut_mat.copyTo(u_lut_);
+
+  cv::Mat nstd_mat(1, 256, CV_32SC1);
+  std::memcpy(nstd_mat.data, noise_std_q8_.data(), 256 * sizeof(int32_t));
+  nstd_mat.copyTo(u_noise_std_);
+
+  if (cfg_.gaussian_blur_sigma > 0.05) {
+    gauss_ksize_ = std::clamp(
+      (static_cast<int>(std::ceil(cfg_.gaussian_blur_sigma * 2.2)) * 2 + 1), 3, 7);
+    cv::Mat gk = cv::getGaussianKernel(gauss_ksize_, cfg_.gaussian_blur_sigma, CV_32F);
+    gauss_weights_.assign(gk.ptr<float>(), gk.ptr<float>() + gauss_ksize_);
+    cv::Mat gw(1, gauss_ksize_, CV_32FC1, gauss_weights_.data());
+    gw.copyTo(u_gauss_weights_);
+  } else {
+    gauss_ksize_ = 0;
+    gauss_weights_.clear();
+    u_gauss_weights_.release();
+  }
+
+  if (has_noise_) {
+    const int pool_w = out_size_.width + kNoisePad;
+    const int pool_h = out_size_.height + kNoisePad;
+    if (noise_pool_q5_.cols < pool_w || noise_pool_q5_.rows < pool_h) {
+      cv::Mat tmp(pool_h, pool_w, CV_32FC3);
+      cv_rng_.fill(tmp, cv::RNG::NORMAL, 0.0f, 32.0f);
+      tmp.convertTo(noise_pool_q5_, CV_8SC3);
+    }
+    noise_pool_q5_.copyTo(u_noise_pool_);
+  } else {
+    u_noise_pool_.release();
+  }
+  gpu_maps_ready_ = true;
+}
+
+bool SimCameraModel::apply_gpu(
+  const cv::Mat & src_bgr, cv::Mat & dst_bgr, const Eigen::Vector3d & omega_cam_rad_s)
+{
+  if (!init_opencl()) return false;
+  if (!gpu_maps_ready_) upload_opencl_maps();
+
+  bool build_ok = false;
+  cv::ocl::Program & prog = get_camera_ocl_program(build_ok);
+  if (!build_ok) {
+    use_gpu_ = false;
+    return false;
+  }
+
+  const int W = out_size_.width;
+  const int H = out_size_.height;
+  src_bgr.copyTo(u_src_);
+  if (u_a_.cols != W || u_a_.rows != H || u_a_.type() != CV_8UC3) {
+    u_a_.create(H, W, CV_8UC3);
+  }
+  if (u_b_.cols != W || u_b_.rows != H || u_b_.type() != CV_8UC3) {
+    u_b_.create(H, W, CV_8UC3);
+  }
+
+  size_t global[2] = {static_cast<size_t>(W), static_cast<size_t>(H)};
+
+  // 1. 几何 remap（若无 remap 则直接复用 u_src_）
+  cv::UMat * cur = &u_src_;
+  if (!u_map1_.empty()) {
+    cv::ocl::Kernel k_remap("cam_remap_16sc2", prog);
+    k_remap.args(
+      cv::ocl::KernelArg::PtrReadOnly(u_src_), static_cast<int>(u_src_.step),
+      static_cast<int>(src_bgr.cols), static_cast<int>(src_bgr.rows),
+      cv::ocl::KernelArg::PtrReadOnly(u_map1_), static_cast<int>(u_map1_.step),
+      cv::ocl::KernelArg::PtrReadOnly(u_map2_), static_cast<int>(u_map2_.step),
+      cv::ocl::KernelArg::PtrWriteOnly(u_a_), static_cast<int>(u_a_.step), W, H);
+    if (!k_remap.run(2, global, nullptr, false)) return false;
+    cur = &u_a_;
+  }
+
+  // 2. 运动模糊（仅当角速度引起的像素拖影 >= 0.75 px）
+  if (cfg_.enable_motion_blur && cfg_.exposure_ms > 0.0) {
+    const double fx =
+      !cfg_.true_camera_matrix.empty() ? cfg_.true_camera_matrix.at<double>(0, 0) : 1300.0;
+    const double fy =
+      !cfg_.true_camera_matrix.empty() ? cfg_.true_camera_matrix.at<double>(1, 1) : 1300.0;
+    const double exp_s = cfg_.exposure_ms * 1e-3;
+    double du = -fx * omega_cam_rad_s.y() * exp_s;
+    double dv = +fy * omega_cam_rad_s.x() * exp_s;
+    const double len = std::hypot(du, dv);
+    if (len >= 0.75) {
+      if (len > cfg_.max_motion_blur_px && cfg_.max_motion_blur_px > 0.0) {
+        const double s = cfg_.max_motion_blur_px / len;
+        du *= s;
+        dv *= s;
+      }
+      const int taps = std::clamp(static_cast<int>(std::ceil(std::hypot(du, dv))) | 1, 3, 9);
+      int ox[9] = {0}, oy[9] = {0};
+      for (int k = 0; k < taps; ++k) {
+        const double t = -0.5 + static_cast<double>(k) / static_cast<double>(taps - 1);
+        ox[k] = static_cast<int>(std::lround(t * du));
+        oy[k] = static_cast<int>(std::lround(t * dv));
+      }
+      cv::UMat * nxt = (cur == &u_a_) ? &u_b_ : &u_a_;
+      cv::ocl::Kernel k_mb("cam_motion_blur", prog);
+      k_mb.args(
+        cv::ocl::KernelArg::PtrReadOnly(*cur), static_cast<int>(cur->step),
+        cv::ocl::KernelArg::PtrWriteOnly(*nxt), static_cast<int>(nxt->step), W, H, taps, ox[0],
+        oy[0], ox[1], oy[1], ox[2], oy[2], ox[3], oy[3], ox[4], oy[4], ox[5], oy[5], ox[6], oy[6],
+        ox[7], oy[7], ox[8], oy[8]);
+      if (!k_mb.run(2, global, nullptr, false)) return false;
+      cur = nxt;
+    }
+  }
+
+  const int has_vig = u_vig_.empty() ? 0 : 1;
+  const int has_lut = use_photometric_lut_ ? 1 : 0;
+  const int has_n = has_noise_ ? 1 : 0;
+  int nox = 0, noy = 0;
+  if (has_n) {
+    std::uniform_int_distribution<int> dist_xy(0, kNoisePad);
+    nox = dist_xy(rng_);
+    noy = dist_xy(rng_);
+  }
+
+  cv::UMat * out = cur;
+  if (gauss_ksize_ >= 3) {
+    if (u_gauss_tmp_.cols != W || u_gauss_tmp_.rows != H || u_gauss_tmp_.type() != CV_16UC3) {
+      u_gauss_tmp_.create(H, W, CV_16UC3);
+    }
+    const int half_k = gauss_ksize_ / 2;
+    cv::ocl::Kernel k_gh("cam_gauss_h", prog);
+    // 手动传 step（以元素为单位给 ushort 表）
+    const int src_step = static_cast<int>(cur->step);
+    const int tmp_step_u16 = static_cast<int>(u_gauss_tmp_.step / sizeof(uint16_t));
+    k_gh.args(
+      cv::ocl::KernelArg::PtrReadOnly(*cur), src_step,
+      cv::ocl::KernelArg::PtrWriteOnly(u_gauss_tmp_), tmp_step_u16, W, H, half_k,
+      cv::ocl::KernelArg::PtrReadOnly(u_gauss_weights_));
+    if (!k_gh.run(2, global, nullptr, false)) return false;
+
+    out = (cur == &u_a_) ? &u_b_ : &u_a_;
+    const int dst_step = static_cast<int>(out->step);
+    const int vig_step = has_vig ? static_cast<int>(u_vig_.step) : 0;
+    const int n_step = has_n ? static_cast<int>(u_noise_pool_.step) : 0;
+    cv::ocl::Kernel k_gv("cam_gauss_v_fused", prog);
+    k_gv.args(
+      cv::ocl::KernelArg::PtrReadOnly(u_gauss_tmp_), tmp_step_u16,
+      cv::ocl::KernelArg::PtrWriteOnly(*out), dst_step, W, H, half_k,
+      cv::ocl::KernelArg::PtrReadOnly(u_gauss_weights_), has_vig,
+      has_vig ? cv::ocl::KernelArg::PtrReadOnly(u_vig_) : cv::ocl::KernelArg::PtrReadOnly(*out),
+      vig_step, has_lut, cv::ocl::KernelArg::PtrReadOnly(u_lut_), has_n,
+      has_n ? cv::ocl::KernelArg::PtrReadOnly(u_noise_pool_) : cv::ocl::KernelArg::PtrReadOnly(*out),
+      n_step, nox, noy, cv::ocl::KernelArg::PtrReadOnly(u_noise_std_));
+    if (!k_gv.run(2, global, nullptr, false)) return false;
+  } else if (has_vig || has_lut || has_n) {
+    if (cur == &u_src_) {
+      u_src_.copyTo(u_a_);
+      cur = &u_a_;
+      out = &u_a_;
+    }
+    const int img_step = static_cast<int>(cur->step);
+    const int vig_step = has_vig ? static_cast<int>(u_vig_.step) : 0;
+    const int n_step = has_n ? static_cast<int>(u_noise_pool_.step) : 0;
+    cv::ocl::Kernel k_f("cam_fused_only", prog);
+    k_f.args(
+      cv::ocl::KernelArg::PtrReadWrite(*cur), img_step, W, H, has_vig,
+      has_vig ? cv::ocl::KernelArg::PtrReadOnly(u_vig_) : cv::ocl::KernelArg::PtrReadOnly(*cur),
+      vig_step, has_lut, cv::ocl::KernelArg::PtrReadOnly(u_lut_), has_n,
+      has_n ? cv::ocl::KernelArg::PtrReadOnly(u_noise_pool_) : cv::ocl::KernelArg::PtrReadOnly(*cur),
+      n_step, nox, noy, cv::ocl::KernelArg::PtrReadOnly(u_noise_std_));
+    if (!k_f.run(2, global, nullptr, false)) return false;
+  }
+
+  out->copyTo(dst_bgr);
+  return true;
+}
+
 void SimCameraModel::apply(
   const cv::Mat & src_bgr, cv::Mat & dst_bgr, const Eigen::Vector3d & omega_cam_rad_s)
 {
@@ -413,10 +850,15 @@ void SimCameraModel::apply(
     return;
   }
 
+  const bool size_changed = (cached_src_size_ != src_bgr.size());
   ensure_maps(src_bgr.size());
+  if (size_changed) gpu_maps_ready_ = false;
 
-  // 1. 几何重映射（内参 + 畸变 + 安装偏角）
-  // 当 dst_bgr 与 src_bgr 不同缓冲时直接写入 dst_bgr，便于调用方做零拷贝双缓冲交换
+  if (apply_gpu(src_bgr, dst_bgr, omega_cam_rad_s)) {
+    return;
+  }
+
+  // CPU 回退路径：几何重映射 -> 运动模糊 -> 异地高斯模糊 -> 单遍融合(暗角 + 曝光/伽马 + 泊松-高斯噪声)
   if (!map1_.empty()) {
     if (&dst_bgr != &src_bgr) {
       cv::remap(src_bgr, dst_bgr, map1_, map2_, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
@@ -433,13 +875,13 @@ void SimCameraModel::apply(
     }
   }
 
-  // 2. 光学链路：运动模糊 -> 镜头 MTF 模糊 -> 单遍融合(暗角 + 曝光/伽马 + 泊松-高斯噪声)
   apply_motion_blur(dst_bgr, omega_cam_rad_s);
 
   if (cfg_.gaussian_blur_sigma > 0.05) {
     const int k = std::clamp(
       (static_cast<int>(std::ceil(cfg_.gaussian_blur_sigma * 2.2)) * 2 + 1), 3, 7);
-    cv::GaussianBlur(dst_bgr, dst_bgr, cv::Size(k, k), cfg_.gaussian_blur_sigma);
+    cv::GaussianBlur(dst_bgr, gauss_buf_, cv::Size(k, k), cfg_.gaussian_blur_sigma);
+    cv::swap(dst_bgr, gauss_buf_);
   }
 
   apply_fused_postprocess(dst_bgr);

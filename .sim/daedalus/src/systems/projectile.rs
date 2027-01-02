@@ -79,13 +79,23 @@ pub fn projectile_launch(
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0);
+        let spread_yaw_deg = std::env::var("DAEDALUS_SPREAD_YAW_DEG")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(spread_deg);
+        let spread_pitch_deg = std::env::var("DAEDALUS_SPREAD_PITCH_DEG")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(spread_deg);
         let speed_jitter = std::env::var("DAEDALUS_SPEED_JITTER")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0);
 
-        if spread_deg > 0.0 || speed_jitter > 0.0 {
+        if spread_yaw_deg > 0.0 || spread_pitch_deg > 0.0 || speed_jitter > 0.0 {
             let mut next_u01 = || -> f32 {
                 let mut s = RNG_STATE.load(Ordering::Relaxed);
                 if s == 0 {
@@ -107,12 +117,13 @@ pub fn projectile_launch(
                 let u2 = next_u01();
                 (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
             };
-            let dir = if spread_deg > 0.0 {
-                let sigma = spread_deg.to_radians();
+            let dir = if spread_yaw_deg > 0.0 || spread_pitch_deg > 0.0 {
+                let sigma_y = spread_yaw_deg.to_radians();
+                let sigma_p = spread_pitch_deg.to_radians();
                 let up_ref = if base_direction.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
                 let right = base_direction.cross(up_ref).normalize_or_zero();
                 let up = right.cross(base_direction).normalize_or_zero();
-                (base_direction + right * (gauss() * sigma) + up * (gauss() * sigma))
+                (base_direction + right * (gauss() * sigma_y) + up * (gauss() * sigma_p))
                     .normalize_or_zero()
             } else {
                 base_direction

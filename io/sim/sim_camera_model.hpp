@@ -91,6 +91,10 @@ public:
 private:
   void init_photometric_lut();
   void ensure_maps(const cv::Size & src_size);
+  bool init_opencl();
+  void upload_opencl_maps();
+  bool apply_gpu(
+    const cv::Mat & src_bgr, cv::Mat & dst_bgr, const Eigen::Vector3d & omega_cam_rad_s);
   void apply_motion_blur(cv::Mat & img, const Eigen::Vector3d & omega_cam_rad_s);
   void apply_fused_postprocess(cv::Mat & img);
 
@@ -113,7 +117,26 @@ private:
   // 复用缓冲区，避免逐帧内存分配
   cv::Mat remap_buf_;
   cv::Mat motion_tmp_buf_;
+  cv::Mat gauss_buf_;
   cv::Mat noise_pool_q5_;  // CV_8SC3, N(0,1)*32 预生成标准正态噪声池
+
+  // OpenCL GPU 加速状态（自动检测，失败回退 CPU；可通过 SIM_CAMERA_MODEL_GPU=0 关闭）
+  bool use_gpu_ = false;
+  bool gpu_init_tried_ = false;
+  bool gpu_maps_ready_ = false;
+  cv::UMat u_src_;
+  cv::UMat u_a_;
+  cv::UMat u_b_;
+  cv::UMat u_gauss_tmp_;
+  cv::UMat u_map1_;
+  cv::UMat u_map2_;
+  cv::UMat u_vig_;
+  cv::UMat u_lut_;
+  cv::UMat u_noise_std_;
+  cv::UMat u_noise_pool_;
+  std::vector<float> gauss_weights_;
+  cv::UMat u_gauss_weights_;
+  int gauss_ksize_ = 0;
 
   cv::RNG cv_rng_;
   std::mt19937 rng_;
